@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -16,21 +15,20 @@ from homeassistant.const import (
     DEGREE,
     PERCENTAGE,
     REVOLUTIONS_PER_MINUTE,
+    EntityCategory,
     UnitOfElectricPotential,
     UnitOfLength,
     UnitOfPressure,
     UnitOfSpeed,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_MODEL, DOMAIN, MODEL_NAMES
+from .const import CONF_MODEL, DOMAIN, MODEL_AUTO, MODEL_NAMES
 from .coordinator import KawasakiCoordinator
-
-_LOGGER = logging.getLogger(__name__)
 
 SENSOR_DESCRIPTIONS = (
     SensorEntityDescription(
@@ -72,6 +70,18 @@ SENSOR_DESCRIPTIONS = (
         native_unit_of_measurement="g",
         state_class=SensorStateClass.MEASUREMENT,
     ),
+    SensorEntityDescription(key="wheelie_flag", name="Wheelie Flag"),
+    SensorEntityDescription(
+        key="wheelie_angle",
+        name="Wheelie Angle",
+        native_unit_of_measurement=DEGREE,
+        state_class=SensorStateClass.MEASUREMENT_ANGLE,
+    ),
+    SensorEntityDescription(key="tcs_level_hb", name="TCS Level HB"),
+    SensorEntityDescription(key="tcs_level_lb", name="TCS Level LB"),
+    SensorEntityDescription(key="rider_torque_request", name="Rider Torque Request"),
+    SensorEntityDescription(key="engine_torque_request", name="Engine Torque Request"),
+    SensorEntityDescription(key="engine_torque_actual", name="Actual Engine Torque"),
     SensorEntityDescription(
         key="total_distance_traveled",
         name="Total Distance Traveled",
@@ -284,38 +294,47 @@ async def async_setup_entry(
     model = entry.data.get(CONF_MODEL, coordinator.model)
     if not isinstance(model, str) or not model:
         model = coordinator.model
-    model_name = MODEL_NAMES.get(model, model)
-
-    supported = coordinator.config.get("supported_fields", {})
-    entities: list[KawasakiSensor] = []
-    created_keys: list[str] = []
-    for description in SENSOR_DESCRIPTIONS:
-        if description.key in supported and not supported[description.key]:
-            _LOGGER.debug(
-                "Skipping unsupported sensor key=%s for %s",
-                description.key,
-                address,
-            )
-            continue
-        entities.append(
-            KawasakiSensor(
-                coordinator=coordinator,
-                description=description,
-                unique_id=f"{address}-{description.key}",
-                address=address,
-                name_prefix=model_name,
-                model_name=model_name,
-            )
-        )
-        created_keys.append(description.key)
-
-    async_add_entities(entities)
-    _LOGGER.debug(
-        "Added %s sensors for %s with keys=%s",
-        len(entities),
-        address,
-        created_keys,
+    model_name = entry.title if model == MODEL_AUTO else MODEL_NAMES.get(model, model)
+    created: set[str] = set()
+    previous_support: dict[str, bool] | None = None
+    diagnostic = SensorEntityDescription(
+        key="clock_sync_status",
+        name="Clock sync status",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        icon="mdi:clock-check-outline",
     )
+
+    @callback
+    def add_supported() -> None:
+        """Add newly discovered entities once, including optional runtime signals."""
+        nonlocal previous_support
+        if previous_support == coordinator.supported:
+            return
+        previous_support = coordinator.supported.copy()
+        entities = []
+        for description in (*SENSOR_DESCRIPTIONS, diagnostic):
+            key = description.key
+            if key in created or (
+                description is not diagnostic and not coordinator.supported.get(key)
+            ):
+                continue
+            entities.append(
+                KawasakiSensor(
+                    coordinator=coordinator,
+                    description=description,
+                    unique_id=f"{address}-{key}",
+                    address=address,
+                    name_prefix=model_name,
+                    model_name=model_name,
+                )
+            )
+            created.add(key)
+        if entities:
+            async_add_entities(entities)
+
+    add_supported()
+    if model == MODEL_AUTO:
+        entry.async_on_unload(coordinator.async_add_listener(add_supported))
 
 
 class KawasakiSensor(CoordinatorEntity[KawasakiCoordinator], SensorEntity):
@@ -348,7 +367,9 @@ class KawasakiSensor(CoordinatorEntity[KawasakiCoordinator], SensorEntity):
             "manufacturer": "Kawasaki",
             "model": self._model_name,
             "model_id": self.coordinator.model,
-            "name": f"Kawasaki {self._model_name}",
+            "name": self._model_name
+            if self._model_name.lower().startswith("kawasaki")
+            else f"Kawasaki {self._model_name}",
         }
         return DeviceInfo(**info)
 
@@ -360,51 +381,37 @@ class KawasakiSensor(CoordinatorEntity[KawasakiCoordinator], SensorEntity):
     @property
     def available(self) -> bool:
         """Return True if the device is available."""
-        return self.coordinator.available
+        key = self.entity_description.key
+        return self.coordinator.available and (
+            key == "clock_sync_status" or self.coordinator.supported.get(key, False)
+        )
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Expose VIN, service/maintenance data, and parsed support flags."""
+        """Keep session diagnostics on one entity, off high-rate telemetry."""
+        if self.entity_description.key != "clock_sync_status":
+            return None
         attrs: dict[str, Any] = {}
         data = self.coordinator.data
 
-        vin = data.get("vin")
-        if isinstance(vin, str) and vin:
-            attrs["vin"] = vin
+        attrs["mode"] = self.coordinator.clock_mode
+        attrs["clock_sync_supported"] = data.get("general_setting_capability", {}).get(
+            "clock_sync_supported"
+        )
 
-        service_maintenance = data.get("service_maintenance")
-        if isinstance(service_maintenance, dict):
-            service_attrs = {
-                key: value
-                for key, value in service_maintenance.items()
-                if key not in {"frame", "payload_len", "sequence", "related_command"}
-            }
-            if service_attrs:
-                attrs["service_maintenance"] = service_attrs
-
-        supported_flags: dict[str, Any] = {}
-        for group_key in (
-            "general_setting_capability",
-            "common_service_config",
-            "mc_info_config",
-            "vehicle_setting_config",
-        ):
-            group = data.get(group_key)
-            if not isinstance(group, dict):
-                continue
-            group_attrs = {
-                key: value
-                for key, value in group.items()
-                if key not in {"frame", "payload_len", "sequence", "related_command"}
-            }
-            if group_attrs:
-                supported_flags[group_key] = group_attrs
-
-        telemetry_supported = self.coordinator.config.get("supported_fields")
-        if isinstance(telemetry_supported, dict):
-            supported_flags["telemetry_supported_fields"] = telemetry_supported
-
-        if supported_flags:
-            attrs["supported_flags"] = supported_flags
-
-        return attrs or None
+        if "service_maintenance" in data:
+            attrs["service_maintenance"] = data["service_maintenance"]
+        attrs["supported_flags"] = {
+            **{
+                key: data[key]
+                for key in (
+                    "general_setting_capability",
+                    "common_service_config",
+                    "mc_info_config",
+                    "vehicle_setting_config",
+                )
+                if key in data
+            },
+            "telemetry_supported_fields": self.coordinator.supported.copy(),
+        }
+        return attrs

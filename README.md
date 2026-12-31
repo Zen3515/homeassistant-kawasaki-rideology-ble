@@ -37,13 +37,56 @@ Notes:
 - Bluetooth must be enabled in Home Assistant.
 - This integration can work with `bluetooth_proxy`; see [Bluetooth Proxy Integration](#bluetooth-proxy-integration).
 
-## Supported Bike Models
+## Model selection and telemetry
 
-The currently supported bike models are defined in `custom_components/kawasaki/const.py`.
+Existing entries keep their model and proxy. To change settings, go to **Settings → Devices & services → Kawasaki Rideology BLE** and choose **Reconfigure** on the entry.
 
-| Model Key | Bike Name | Config File |
-| --- | --- | --- |
-| `z500` | `Z500 (ER500F)` | `z500_er500f_config.json` |
+| Model | Behavior |
+| --- | --- |
+| Z500 (ER500F) | Uses the tested [profile](custom_components/kawasaki/configs/z500_er500f_config.json). The bike supplies live scaling and capability flags. |
+| Auto detect (BLE5) | Reads capabilities from the bike on connection. Useful for other models that share the BLE5 service and startup sequence. |
+
+Auto detection creates sensors after the first valid response and caches the discovered profile in the Home Assistant config entry. A reconnect refreshes it. Tire pressure, suspension and IMU entities appear when their data is observed. Discovery has been tested with recorded ER500F traffic and simulated profiles. Other motorcycles still need hardware validation.
+
+**Battery refresh while streaming** optionally requests a vehicle snapshot every 30 seconds, 1 minute or 5 minutes while battery readings are stale. The default is off. The existing recovery probe for a silent connection remains independent.
+
+The **Clock sync status** diagnostic sensor holds the support flags and service information. If an automation reads these attributes from a telemetry sensor, point it at this diagnostic sensor instead. The integration no longer includes the VIN in entity attributes or frame logs.
+
+## Clock synchronization
+
+Clock sync is **off by default**. Home Assistant uses its configured local time zone. Check it before enabling clock sync.
+
+| Clock sync mode | What happens |
+| --- | --- |
+| Off | Reads telemetry without issuing a clock write. |
+| Manual (supported bikes) | Adds a **Sync clock** button. The live capability must permit a clock update. |
+| On connection (supported bikes) | Checks the clock after startup and syncs if needed. The button remains available. |
+| Experimental Z500 test (manual only) | Adds a **Test clock sync** button for the Z500 profile. No automatic clock writes. |
+
+Rideology 2.12.0 checks the top two bits of byte 7 of the bike’s general settings capability response (`0x1A`). Only mode 0 enables its clock write. The captured Z500 reports mode 3 and returns blank settings. This explains why the app skips synchronization. Whether the meter firmware accepts a write is unknown.
+
+The clock and shift lamp share the same `0x1B` settings packet. The integration reads the current settings, preserves byte 8, sends at most one clock write and requests a separate readback. It skips the write if the clock is already current. A transport acknowledgment alone cannot establish success.
+
+### Experimental Z500 test
+
+This is an unverified vehicle settings write. The captured meter returns `FF` in the shift-lamp byte. The test sends that byte back unchanged. Its effect on this firmware is unknown. Leave the feature off if you do not want to try this write.
+
+1. Note the dashboard time and shift-lamp settings. Park in neutral with ignition on and the engine off.
+2. Reconfigure the **Z500 (ER500F)** profile and select **Experimental Z500 test (manual only)**.
+3. Wait for fresh zero RPM, zero speed and neutral gear. Press **Test clock sync** once.
+4. Check the dashboard time and shift-lamp settings directly. Check the **Clock sync status** sensor before considering another attempt.
+
+The override requires a live ER500F identifier and the observed blank capability and settings layout. It checks stationary telemetry again after reading settings. It never runs on reconnect or from cached permissions.
+
+| Status | Meaning |
+| --- | --- |
+| `verified` / `already_current` | A settings read matched Home Assistant time after the write / before any write. |
+| `unsupported` / `no_capability` | The current session does not permit this operation. |
+| `park_required` | Fresh stationary, engine-off, neutral telemetry is required. |
+| `unknown_shift_lamp` / `unexpected_settings` / `read_failed` / `read_timeout` | The pre-write check failed. No clock write was sent. |
+| `rejected` | The bike returned a negative settings result. |
+| `unverified` | The integration could not confirm the change. Check the dashboard, especially if the meter returns blank settings. |
+| `check_shift_lamp` | The returned shift-lamp byte changed. Check the dashboard settings. |
 
 ## Bluetooth Proxy Integration
 
@@ -153,7 +196,7 @@ This is a temporary workaround. When passkey pairing support is fully available 
 
 For each bike, Bluetooth should appear as `Kawasaki-XXXX`, where `XXXX` is the model identifier.
 
-To add support for a new model, create a model config file.  
+Try **Auto detect (BLE5)** first. For a bike that needs custom startup or explicit sensor overrides, create a model config file.
 For example, for a Z500:
 `custom_components/kawasaki/configs/z500_er500f_config.json`
 
@@ -163,8 +206,7 @@ This file defines:
 
 If the bike has an IMU, configure it in this file.
 
-You can manually experiment with this file to add support for your motorcycle, but the proper method is to retrieve the values from the API directly.  
-If you need help with that process, please send me a personal message. In the future, there may be a script to automate this.
+The integration obtains the configuration directly from complete BLE notifications. The three inputs for the offline generator are `0x40` (information), `0x47` (tuning) and `0x1D` (common service). Use the full notification bytes including the header. The generator shares its layouts and telemetry mapping with the integration.
 
 ### Model Config Generation
 
@@ -186,7 +228,7 @@ python3 tools/make_ble5_config.py \
 
 ### Startup Frame and Profile
 
-This step requires sniffing.
+Start with the built-in BLE5 sequence. A different sequence may require a capture.
 
 On Android, you can use the Bluetooth HCI log from Developer Options.  
 Open the log in Wireshark, identify the frame ID/profile data, and update your model config.
@@ -200,7 +242,11 @@ There are several parameters you may need to tune, such as:
 - `require_startup_responses`
 - `startup_no_wait_frames`
 
-Set these based on trial and error for your specific bike model.
+Keep raw logging off during normal use. For `0x40`, `0x1A`, `0x1D` and `0x47`, startup waits for the actual capability data. Incomplete responses are retried up to five times at 500 ms intervals. A short ACK cannot complete a capability read.
+
+### Tests
+
+Run `python3 -m unittest discover -s tests` from the repository root. The BLE tests simulate notifications without connecting to a motorcycle. The coordinator and entity tests additionally require Home Assistant Core and its Bluetooth dependencies and skip when Core is absent.
 
 ## Disclaimer
 

@@ -3,17 +3,34 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 import contextlib
-from datetime import datetime
 import logging
 import platform
 import time
+from collections.abc import Awaitable, Callable
 
 from bleak import BleakClient, BleakError
 from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import establish_connection
+
+from .capabilities import (
+    COMMON_SERVICE_CONFIG_LAYOUT as _COMMON_SERVICE_CONFIG_FIELD_LAYOUT,
+)
+from .capabilities import (
+    HIGH_RATE_FIELDS,
+    OPTIONAL_FIELDS,
+    derive_ble5_telemetry_settings,
+)
+from .capabilities import (
+    INFO_CONFIG_LAYOUT as _INFO_CONFIG_FIELD_LAYOUT,
+)
+from .capabilities import (
+    TUNING_CONFIG_LAYOUT as _TUNING_CONFIG_FIELD_LAYOUT,
+)
+from .capabilities import (
+    config_retry_required as needs_config_retry,
+)
 
 SERVICE_UUID = "92faec07-c075-4b7c-a6c2-bbd1d1a150f5"
 CONTROL_UUID = "acf1b15c-10f9-4942-a32d-f9e019b95402"
@@ -41,6 +58,15 @@ FRAME_VEHICLE_SETTINGS = 0x48
 FRAME_STATUS_REPORT = 0x30
 FRAME_RIDING_LOG_MID = 0x4A
 FRAME_RIDING_LOG_HIGH = 0x4B
+
+CONFIG_FRAMES = frozenset(
+    {
+        FRAME_MC_INFO_CONFIG,
+        FRAME_GENERAL_SETTING_CAPABILITY,
+        FRAME_VEHICLE_SETTING_CONFIG,
+        FRAME_COMMON_SERVICE,
+    }
+)
 
 DEFAULT_STARTUP_FRAMES = (
     FRAME_MODEL_INFO,
@@ -79,83 +105,6 @@ _FRAME_NAME_BY_ID: dict[int, str] = {
     FRAME_RIDING_LOG_MID: "riding_log_mid",
     FRAME_RIDING_LOG_HIGH: "riding_log_high",
 }
-
-_INFO_CONFIG_FIELD_LAYOUT: tuple[tuple[str, int, int, int], ...] = (
-    ("total_distance_traveled", 7, 0xC0, 6),
-    ("total_fuel_consumed", 7, 0x30, 4),
-    ("engine_fuel_rate", 7, 0x0C, 2),
-    ("ecu_battery12V", 7, 0x03, 0),
-    ("engine_water_temperature", 8, 0xC0, 6),
-    ("engine_oil_temperature", 8, 0x30, 4),
-    ("inlet_air_temperature", 8, 0x0C, 2),
-    ("boost_temperature", 8, 0x03, 0),
-    ("boost_pressure", 9, 0xC0, 6),
-    ("fuel_injection", 9, 0x30, 4),
-    ("wheel_speed", 9, 0x0C, 2),
-    ("engine_speed", 9, 0x03, 0),
-    ("gear_position", 10, 0xF0, 4),
-    ("throttle_position", 10, 0x0C, 2),
-    ("acceleration", 10, 0x03, 0),
-    ("lean_angle", 11, 0xC0, 6),
-    ("wheelie_flag", 11, 0x30, 4),
-    ("wheelie_angle", 11, 0x0C, 2),
-    ("tcs_level_hb", 11, 0x03, 0),
-    ("tcs_level_lb", 12, 0xC0, 6),
-    ("rider_torque_request", 12, 0x30, 4),
-    ("engine_torque_request", 12, 0x0C, 2),
-    ("engine_torque_actual", 12, 0x03, 0),
-    ("odometer", 27, 0xC0, 6),
-    ("fuel_gauge", 27, 0x30, 4),
-    ("average_fuel_mileage", 27, 0x0C, 2),
-    ("meter_battery12V", 27, 0x03, 0),
-    ("tripA", 28, 0xC0, 6),
-    ("tripB", 28, 0x30, 4),
-    ("average_speed", 28, 0x0C, 2),
-    ("outer_air_temperature", 28, 0x03, 0),
-    ("range_symbol", 29, 0xC0, 6),
-    ("range", 29, 0x30, 4),
-    ("fuel_consumption", 29, 0x0C, 2),
-    ("total_time", 29, 0x03, 0),
-    ("instant_fuel_consumption", 31, 0x0C, 2),
-)
-
-_TUNING_CONFIG_FIELD_LAYOUT: tuple[tuple[str, int, int, int], ...] = (
-    ("tuning_capability_fiEcu", 7, 0x30, 4),
-    ("ktrc", 8, 0xC0, 6),
-    ("riding_mode", 8, 0x30, 4),
-    ("kqs", 8, 0x0C, 2),
-    ("kebc", 8, 0x03, 0),
-    ("power", 9, 0xC0, 6),
-    ("tuning_capability_meter", 17, 0xC0, 6),
-    ("kecs_preload_mode", 19, 0x30, 4),
-    ("kecs_mode", 19, 0x0C, 2),
-    ("kecs_load_adjustment", 19, 0x03, 0),
-    ("kecs_damping_frCom", 20, 0xC0, 6),
-    ("kecs_damping_frTen", 20, 0x30, 4),
-    ("kecs_damping_rrCom", 20, 0x0C, 2),
-    ("kecs_damping_rrTen", 20, 0x03, 0),
-)
-
-_COMMON_SERVICE_CONFIG_FIELD_LAYOUT: tuple[tuple[str, int, int, int], ...] = (
-    ("kawasaki_service_setting_capability", 7, 0xC0, 6),
-    ("user_setting_capability", 7, 0x30, 4),
-    ("oil_change_setting_capability", 7, 0x0C, 2),
-    ("kawasaki_service_notify", 8, 0xC0, 6),
-    ("kawasaki_service_month", 8, 0x30, 4),
-    ("kawasaki_service_day", 8, 0x0C, 2),
-    ("kawasaki_service_year", 8, 0x03, 0),
-    ("kawasaki_service_distance", 9, 0x30, 4),
-    ("user_setting_notify", 9, 0x0C, 2),
-    ("user_setting_month", 9, 0x03, 0),
-    ("user_setting_day", 10, 0xC0, 6),
-    ("user_setting_year", 10, 0x30, 4),
-    ("user_setting_distance", 10, 0x03, 0),
-    ("oil_change_notify", 11, 0xC0, 6),
-    ("oil_change_month", 11, 0x30, 4),
-    ("oil_change_day", 11, 0x0C, 2),
-    ("oil_change_year", 11, 0x03, 0),
-    ("oil_change_distance", 12, 0x30, 4),
-)
 
 
 def _frame_name(frame_id: int | None) -> str:
@@ -250,13 +199,14 @@ class KawiBle5Client:
         """Initialize the BLE client."""
         self.address = address
         self.ble_device = ble_device
-        self.config = config or {}
+        self.config = dict(config or {})
+        self._profile_fields = self.config.get("supported_fields", {})
         self.rpm_mode = rpm_mode or self.config.get("rpm_mode") or "auto"
         self.wheel_mode = wheel_mode or self.config.get("wheel_mode") or "auto"
         self.mtu = mtu
         self.log_1b = log_1b
         self.debug = debug
-        self.log_all_frames = bool(self.config.get("log_all_frames", True))
+        self.log_all_frames = bool(self.config.get("log_all_frames", False))
         self.control_write_with_response = (
             control_write_with_response
             if control_write_with_response is not None
@@ -283,9 +233,6 @@ class KawiBle5Client:
         self.startup_wait_timeout_s = float(
             self.config.get("startup_wait_timeout_s", 3.0)
         )
-        self.startup_wait_poll_s = max(
-            0.01, float(self.config.get("startup_wait_poll_s", 0.05))
-        )
         self.startup_retries = max(0, int(self.config.get("startup_retries", 0)))
         self.startup_retry_delay_s = max(
             0.0, float(self.config.get("startup_retry_delay_s", 0.5))
@@ -296,18 +243,19 @@ class KawiBle5Client:
         self.connect_timeout_s = max(
             1.0, float(self.config.get("connect_timeout_s", 12.0))
         )
-        self._max_pending_frames = max(
-            32, int(self.config.get("max_pending_frames", 512))
-        )
         self._client: BleakClient | None = None
         self._services_cache = None
         self._control_target: BleakGATTCharacteristic | str = CONTROL_UUID
         self._notify_targets: list[BleakGATTCharacteristic | str] = list(NOTIFY_UUIDS)
         self._notify_handle_to_uuid: dict[int, str] = {}
-        self._pending_frames: list[bytes] = []
+        self._response: tuple[Callable[[bytes], bool], asyncio.Future[bytes]] | None = (
+            None
+        )
         self.last_riding_log: dict | None = None
         self.last_riding_log_ext: dict | None = None
         self.last_riding_log_high: dict | None = None
+        self.is_er500 = False
+        self.blank_general_capability = False
         self.last_general: dict | None = None
         self.last_general_setting_capability: dict | None = None
         self.last_service_indicator: dict | None = None
@@ -351,7 +299,9 @@ class KawiBle5Client:
 
     def _client_label(self) -> str:
         """Return a stable client label for logs."""
-        return self.address or (self.ble_device.address if self.ble_device else "unknown")
+        return self.address or (
+            self.ble_device.address if self.ble_device else "unknown"
+        )
 
     def _notify_target_id(self, target: BleakGATTCharacteristic | str) -> str:
         """Return a readable notify target label for logs."""
@@ -529,9 +479,7 @@ class KawiBle5Client:
             notify_summary,
         )
 
-    async def _async_start_notifications(
-        self, *, allow_pair_fallback: bool
-    ) -> None:
+    async def _async_start_notifications(self, *, allow_pair_fallback: bool) -> None:
         """Enable notifications, optionally pairing on auth-related failure."""
         if not self._client:
             raise RuntimeError("BLE client unavailable during startup notifications")
@@ -698,7 +646,6 @@ class KawiBle5Client:
             await self._async_start_notifications(
                 allow_pair_fallback=not rebond_succeeded
             )
-            self._pending_frames.clear()
             _LOGGER.debug(
                 "Notifications enabled for %s (cache=%s)",
                 self._client_label(),
@@ -785,7 +732,9 @@ class KawiBle5Client:
                     )
 
             if services is None and allow_property_fallback:
-                services = self._services_cache or getattr(self._client, "services", None)
+                services = self._services_cache or getattr(
+                    self._client, "services", None
+                )
             elif services is None:
                 cached_property_services = getattr(self._client, "services", None)
                 if cached_property_services:
@@ -813,7 +762,9 @@ class KawiBle5Client:
             service_uuids = [
                 str(getattr(service, "uuid", "?")) for service in service_values
             ]
-            has_target_service = any(uuid.lower() == SERVICE_UUID for uuid in service_uuids)
+            has_target_service = any(
+                uuid.lower() == SERVICE_UUID for uuid in service_uuids
+            )
             if service_values:
                 _LOGGER.debug(
                     "Refreshed GATT services after %s on attempt %s via %s: %s",
@@ -844,6 +795,10 @@ class KawiBle5Client:
 
     async def async_stop(self) -> None:
         """Stop notifications and disconnect."""
+        if self._response is not None:
+            _, waiter = self._response
+            if not waiter.done():
+                waiter.set_exception(BleakError("Disconnected"))
         if not self._client:
             _LOGGER.debug("Skipping stop because client is not connected")
             return
@@ -893,7 +848,10 @@ class KawiBle5Client:
                 self._control_target, data, response=response
             )
         except BleakError as exc:
-            if "Insufficient authorization" in str(exc):
+            if (
+                "Insufficient authorization" in str(exc)
+                and data[5:8] != b"\x05\x4a\x01"
+            ):
                 _LOGGER.debug(
                     "Write rejected (authorization). Attempting pair then retry."
                 )
@@ -1056,7 +1014,9 @@ class KawiBle5Client:
     async def async_pair(self) -> bool:
         """Attempt to pair/bond if the backend supports it."""
         if not self._client or not hasattr(self._client, "pair"):
-            _LOGGER.debug("Pair skipped for %s because backend has no pair()", self.address)
+            _LOGGER.debug(
+                "Pair skipped for %s because backend has no pair()", self.address
+            )
             return False
         try:
             paired = await self._client.pair()  # type: ignore[func-returns-value]
@@ -1146,10 +1106,8 @@ class KawiBle5Client:
     async def _send_startup_frame(self, frame_id: int) -> None:
         """Send one startup frame by command ID."""
         if frame_id == FRAME_GENERAL_SETTINGS:
-            if self.config.get("startup_time_sync"):
-                await self.async_send_time_sync()
-            else:
-                await self.async_request_general_settings()
+            # Always read settings first. Clock writes are separate, opt-in operations.
+            await self.async_request_general_settings()
             return
 
         if frame_id == FRAME_MC_INFO:
@@ -1213,64 +1171,67 @@ class KawiBle5Client:
             startup_source,
             ", ".join(f"0x{frame_id:02X}" for frame_id in resolved),
         )
-        _LOGGER.debug(
-            (
-                "Startup response policy: require_startup_responses=%s "
-                "startup_wait_frames=%s startup_no_wait_frames=%s timeout=%.2fs poll=%.2fs"
-            ),
-            self.require_startup_responses,
-            sorted(self.startup_wait_frames),
-            sorted(self.startup_no_wait_frames),
-            self.startup_wait_timeout_s,
-            self.startup_wait_poll_s,
-        )
-
         inter_delay = float(self.config.get("startup_inter_frame_delay_s", 0.2))
         for idx, frame_id in enumerate(resolved):
-            should_wait = self._should_wait_for_startup_frame(frame_id)
-            max_attempts = 1 + self.startup_retries if should_wait else 1
-            for attempt in range(1, max_attempts + 1):
-                start_index = len(self._pending_frames)
-                _LOGGER.debug(
-                    (
-                        "Startup step %s/%s sending 0x%02X "
-                        "(pending_before=%s should_wait=%s attempt=%s/%s)"
-                    ),
-                    idx + 1,
-                    len(resolved),
-                    frame_id,
-                    start_index,
-                    should_wait,
-                    attempt,
-                    max_attempts,
-                )
+            if self._should_wait_for_startup_frame(frame_id):
+                await self._async_startup_step(frame_id)
+            else:
                 await self._send_startup_frame(frame_id)
-
-                if not should_wait:
-                    break
-                try:
-                    await self._wait_for_startup_response(
-                        frame_id, start_index=start_index
-                    )
-                    break
-                except TimeoutError:
-                    if attempt >= max_attempts:
-                        raise
-                    _LOGGER.warning(
-                        (
-                            "No startup response for 0x%02X on attempt %s/%s; "
-                            "retrying after %.2fs"
-                        ),
-                        frame_id,
-                        attempt,
-                        max_attempts,
-                        self.startup_retry_delay_s,
-                    )
-                    if self.startup_retry_delay_s > 0:
-                        await asyncio.sleep(self.startup_retry_delay_s)
-
             if idx < len(resolved) - 1 and inter_delay > 0:
                 await asyncio.sleep(inter_delay)
+
+    async def _async_startup_step(self, frame_id: int) -> None:
+        """Retry missing responses separately from incomplete capability groups."""
+        matcher, expected = _startup_response_matcher(frame_id)
+        timeouts = incomplete = 0
+        while True:
+            try:
+                packet = await self._exchange(
+                    lambda: self._send_startup_frame(frame_id), matcher
+                )
+            except TimeoutError:
+                if timeouts >= self.startup_retries:
+                    raise TimeoutError(f"No {expected} for 0x{frame_id:02X}") from None
+                timeouts += 1
+                delay = self.startup_retry_delay_s
+            else:
+                if frame_id not in CONFIG_FRAMES or _parse_capability(packet).get(
+                    "config_valid"
+                ):
+                    return
+                if incomplete >= 5:
+                    raise TimeoutError(
+                        f"Incomplete capability 0x{frame_id:02X} after 5 retries"
+                    )
+                incomplete += 1
+                delay = 0.5
+            _LOGGER.debug("Retrying startup request 0x%02X in %.2fs", frame_id, delay)
+            await asyncio.sleep(delay)
+
+    async def _exchange(
+        self,
+        send: Callable[[], Awaitable[None]],
+        matches: Callable[[bytes], bool],
+    ) -> bytes:
+        """Arm the reply before writing so even a synchronous notification is seen."""
+        if self._response is not None:
+            raise RuntimeError("A BLE5 request is already in progress")
+        waiter = asyncio.get_running_loop().create_future()
+        self._response = matches, waiter
+        try:
+            await send()
+            async with asyncio.timeout(self.startup_wait_timeout_s):
+                return await waiter
+        finally:
+            self._response = None
+            waiter.cancel()
+
+    async def async_general_exchange(self, request: bytes) -> bytes:
+        """Only a full settings notification can confirm a read or clock write."""
+        return await self._exchange(
+            lambda: self.async_send(request),
+            lambda p: p[0] == FRAME_GENERAL_SETTINGS and len(p) >= 15,
+        )
 
     def _should_wait_for_startup_frame(self, frame_id: int) -> bool:
         """Return whether startup should block waiting for this frame response."""
@@ -1298,113 +1259,6 @@ class KawiBle5Client:
         )
         return True
 
-    async def _wait_for_startup_response(
-        self, command_id: int, *, start_index: int
-    ) -> bytes:
-        """Wait for the app-observed response/ack frame for a startup command."""
-        predicate, expected = _startup_response_matcher(command_id)
-        _LOGGER.debug(
-            "Waiting up to %.2fs for startup response to 0x%02X (%s)",
-            self.startup_wait_timeout_s,
-            command_id,
-            expected,
-        )
-        frame = await self._wait_for_frame(
-            predicate,
-            timeout=self.startup_wait_timeout_s,
-            start_index=start_index,
-            description=f"response to 0x{command_id:02X} ({expected})",
-        )
-        _LOGGER.debug(
-            "Matched startup response for 0x%02X: frame=0x%02X raw=%s",
-            command_id,
-            frame[0],
-            frame.hex(),
-        )
-        return frame
-
-    async def _wait_for_frame(
-        self,
-        predicate: Callable[[bytes], bool],
-        *,
-        timeout: float,
-        start_index: int,
-        description: str,
-    ) -> bytes:
-        """Wait for a frame matching the predicate from pending notifications."""
-        deadline = asyncio.get_running_loop().time() + timeout
-        cursor = start_index
-        while True:
-            pending_len = len(self._pending_frames)
-            for idx in range(cursor, pending_len):
-                frame = self._pending_frames[idx]
-                if predicate(frame):
-                    return self._pending_frames.pop(idx)
-            cursor = pending_len
-
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"Timed out waiting for {description}; "
-                    f"pending_frames={len(self._pending_frames)} "
-                    f"recent={self._pending_frame_summary()}"
-                )
-
-            await asyncio.sleep(min(self.startup_wait_poll_s, remaining))
-
-    def _track_pending_frame(self, payload: bytes) -> None:
-        """Keep a bounded FIFO of received frames for startup response matching."""
-        self._pending_frames.append(payload)
-        overflow = len(self._pending_frames) - self._max_pending_frames
-        if overflow > 0:
-            del self._pending_frames[:overflow]
-
-    def _pending_frame_summary(self, limit: int = 8) -> str:
-        """Return a compact summary of recently seen pending frames."""
-        if not self._pending_frames:
-            return "[]"
-        tail = self._pending_frames[-limit:]
-        summary = ", ".join(f"0x{frame[0]:02X}" for frame in tail if frame)
-        return f"[{summary}]"
-
-    async def async_send_time_sync(
-        self,
-        *,
-        shift_status: int = 1,
-        shift_level: int = 1,
-        when: datetime | None = None,
-    ) -> None:
-        """Send a time sync frame (0x1B)."""
-        when = when or datetime.now()
-        shift_level = max(0, min(63, shift_level))
-        shift_status = max(0, min(3, shift_status))
-        _LOGGER.debug(
-            "Sending time sync shift_status=%s shift_level=%s when=%s",
-            shift_status,
-            shift_level,
-            when.isoformat(),
-        )
-        frame = bytes(
-            [
-                0x1B,
-                0x0C,
-                0x00,
-                0xFF,
-                0xFF,
-                0x05,
-                0x4A,
-                0x01,  # request/ack flag used by app
-                ((shift_status & 0x03) << 6) | (shift_level & 0x3F),
-                when.day & 0x3F,
-                when.month & 0x0F,
-                (when.year - 2000) & 0xFF,
-                when.hour & 0x1F,
-                when.minute & 0x3F,
-                when.second & 0x3F,
-            ]
-        )
-        await self.async_send(frame)
-
     async def async_request_general_settings(self) -> None:
         """Request general settings (0x1B)."""
         _LOGGER.debug("Requesting general settings")
@@ -1414,470 +1268,160 @@ class KawiBle5Client:
         self, sender: BleakGATTCharacteristic | int, data: bytearray
     ) -> None:
         """Handle notify frames emitted by the BLE characteristics."""
-        if not data:
+        if len(data) < 3 or len(data) != data[1] + 3:
+            _LOGGER.debug("Ignoring malformed BLE5 notification, length=%d", len(data))
             return
         payload = bytes(data)
-        self._track_pending_frame(payload)
-        if isinstance(sender, BleakGATTCharacteristic):
-            sender_id = sender.uuid
-        elif isinstance(sender, int):
-            sender_id = self._notify_handle_to_uuid.get(sender, f"handle:{sender}")
-        else:
-            sender_id = str(sender)
-        if self.log_all_frames or self.debug:
-            _LOGGER.debug(
-                "Notification from %s frame=0x%02X len=%s raw=%s",
-                sender_id,
-                data[0],
-                len(data),
-                payload.hex(),
-            )
-        frame_id = data[0]
-        parsed: dict | None = None
+        frame_id = payload[0]
+        if self._response is not None:
+            matches, waiter = self._response
+            if not waiter.done() and matches(payload):
+                waiter.set_result(payload)
+        if (self.log_all_frames or self.debug) and frame_id != FRAME_MODEL_INFO:
+            _LOGGER.debug("Notification frame=0x%02X raw=%s", frame_id, payload.hex())
 
-        if frame_id == FRAME_GENERAL_SETTINGS:
-            parsed = parse_general_settings(payload, self.last_general_setting_capability)
-            self.last_general = parsed
-            time_fields_supported: bool | None = None
-            shift_lamp_supported: bool | None = None
-            if self.last_general_setting_capability:
-                day = self.last_general_setting_capability.get("supports_day_setting")
-                month = self.last_general_setting_capability.get("supports_month_setting")
-                year = self.last_general_setting_capability.get("supports_year_setting")
-                hour = self.last_general_setting_capability.get("supports_hour_setting")
-                minute = self.last_general_setting_capability.get("supports_minute_setting")
-                second = self.last_general_setting_capability.get("supports_second_setting")
-                shift_lamp_supported = self.last_general_setting_capability.get(
-                    "shift_lamp_level_supported"
-                )
-                if all(
-                    isinstance(flag, bool)
-                    for flag in (day, month, year, hour, minute, second)
-                ):
-                    time_fields_supported = bool(
-                        day and month and year and hour and minute and second
-                    )
-            _LOGGER.info(
-                (
-                    "Parsed frame 0x1B general settings: "
-                    "shift_lamp_supported=%s time_fields_supported=%s "
-                    "shift_lamp_status=%s shift_lamp_level=%s shift_lamp_rpm=%s "
-                    "date=%s-%s-%s time=%s:%s:%s"
-                ),
-                shift_lamp_supported,
-                time_fields_supported,
-                parsed.get("shift_lamp_status"),
-                parsed.get("shift_lamp_level"),
-                parsed.get("shift_lamp_rpm"),
-                parsed.get("year"),
-                parsed.get("month"),
-                parsed.get("day"),
-                parsed.get("hour"),
-                parsed.get("minute"),
-                parsed.get("second"),
-            )
-            _LOGGER.debug("Parsed general settings frame: %s", parsed)
-            if not (self.log_1b or self.debug):
-                parsed = None
-        elif frame_id == FRAME_METER_INDICATION_INIT:
-            parsed = parse_meter_indication_init(payload)
-            _LOGGER.info(
-                (
-                    "Parsed frame 0x08 meter indication init: "
-                    "block_id=0x%02X command=0x%02X enabled=%s "
-                    "param_1=%s param_2=%s param_3=%s param_4=%s "
-                    "is_default_profile=%s"
-                ),
-                parsed.get("block_id", 0),
-                parsed.get("command_id", 0),
-                parsed.get("enabled"),
-                parsed.get("param_1"),
-                parsed.get("param_2"),
-                parsed.get("param_3"),
-                parsed.get("param_4"),
-                parsed.get("is_default_profile"),
-            )
-            _LOGGER.debug("Parsed frame 0x08 meter indication init: %s", parsed)
-        elif frame_id == FRAME_PHONE_MODEL:
-            parsed = parse_phone_model(payload)
-            _LOGGER.info(
-                "Parsed frame 0x0B phone model: text=%s chunk_ids=%s",
-                parsed.get("text"),
-                parsed.get("chunk_ids"),
-            )
-            _LOGGER.debug("Parsed frame 0x0B phone model: %s", parsed)
-        elif frame_id == FRAME_EMC_INFO:
-            parsed = parse_emc_info(payload)
-            if parsed.get("packet_type") == "service_indicator_config_like":
-                _LOGGER.info(
-                    (
-                        "Parsed frame 0x42 EMC info: packet_type=%s valid=%s "
-                        "kawasaki_supported=%s rider_supported=%s oil_supported=%s "
-                        "supported_count=%s unsupported_count=%s"
-                    ),
-                    parsed.get("packet_type"),
-                    parsed.get("config_valid"),
-                    parsed.get("kawasaki_service_supported"),
-                    parsed.get("rider_setting_supported"),
-                    parsed.get("oil_change_supported"),
-                    parsed.get("supported_count"),
-                    parsed.get("unsupported_count"),
-                )
-            else:
-                _LOGGER.info(
-                    (
-                        "Parsed frame 0x42 EMC info: packet_type=%s payload_len=%s "
-                        "text=%s block_id=%s block_value=%s"
-                    ),
-                    parsed.get("packet_type"),
-                    parsed.get("payload_len"),
-                    parsed.get("text"),
-                    parsed.get("block_id"),
-                    parsed.get("block_value"),
-                )
-            _LOGGER.debug("Parsed frame 0x42 EMC info: %s", parsed)
-        elif frame_id == FRAME_ACK:
-            parsed = parse_ack(payload)
-            ack_command = parsed.get("ack_command")
-            ack_command_name = parsed.get("ack_command_name")
-            result_code = parsed.get("result_code")
-            result_text = parsed.get("result_text")
-            if isinstance(ack_command, int):
-                if ack_command == FRAME_PHONE_MODEL:
-                    _LOGGER.info(
-                        "Received ACK 0x20: command=0x%02X (%s) text=%s",
-                        ack_command,
-                        (
-                            ack_command_name
-                            if isinstance(ack_command_name, str)
-                            else _frame_name(ack_command)
-                        ),
-                        parsed.get("phone_model_text"),
-                    )
-                else:
-                    _LOGGER.info(
-                        "Received ACK 0x20: command=0x%02X (%s) result=%s",
-                        ack_command,
-                        (
-                            ack_command_name
-                            if isinstance(ack_command_name, str)
-                            else _frame_name(ack_command)
-                        ),
-                        (
-                            f"0x{result_code:02X} ({result_text})"
-                            if isinstance(result_code, int)
-                            else "unknown"
-                        ),
-                    )
-                if ack_command == FRAME_METER_INDICATION_INIT:
-                    _LOGGER.info(
-                        (
-                            "ACK details for frame 0x08: block_id=0x%02X command=0x%02X "
-                            "param_1=%s param_2=%s param_3=%s param_4=%s"
-                        ),
-                        parsed.get("meter_indication_block_id", 0),
-                        parsed.get("meter_indication_command_id", 0),
-                        parsed.get("meter_indication_param_1"),
-                        parsed.get("meter_indication_param_2"),
-                        parsed.get("meter_indication_param_3"),
-                        parsed.get("meter_indication_param_4"),
-                    )
-                if ack_command == FRAME_PHONE_MODEL:
-                    _LOGGER.info(
-                        "ACK details for frame 0x0B: chunk_ids=%s",
-                        parsed.get("phone_model_chunk_ids"),
-                    )
-                if ack_command == FRAME_EMC_INFO:
-                    _LOGGER.info(
-                        "ACK details for frame 0x42: status=%s",
-                        parsed.get("result_text"),
-                    )
-            else:
-                _LOGGER.info("Received ACK 0x20: %s", parsed)
-            _LOGGER.debug("Parsed ACK frame: %s", parsed)
-        elif frame_id == FRAME_MODEL_INFO:
-            parsed = parse_model_info(payload)
-            vin = parsed.get("vin")
-            if isinstance(vin, str) and vin:
-                _LOGGER.info("Received VIN from frame 0x03: %s", vin)
-            _LOGGER.debug("Parsed model info frame: %s", parsed)
-        elif frame_id == FRAME_GENERAL_SETTING_CAPABILITY:
-            parsed = parse_general_setting_capability(payload)
-            self.last_general_setting_capability = parsed
-            _LOGGER.info(
-                (
-                    "Parsed frame 0x1A general-setting capability: "
-                    "valid=%s shift_lamp_supported=%s shift_lamp_min=%s "
-                    "shift_lamp_max=%s"
-                ),
-                parsed.get("config_valid"),
-                parsed.get("shift_lamp_level_supported"),
-                parsed.get("shift_lamp_level_min"),
-                parsed.get("shift_lamp_level_max"),
-            )
-            _LOGGER.debug("Parsed frame 0x1A general-setting capability: %s", parsed)
-        elif frame_id == FRAME_MC_INFO_CONFIG:
-            parsed = parse_info_config_flags(payload)
-            self.last_info_config_flags = {
-                name: value
-                for name, _, _, _ in _INFO_CONFIG_FIELD_LAYOUT
-                if isinstance((value := parsed.get(name)), int)
-            }
-            _LOGGER.info(
-                (
-                    "Parsed frame 0x40 MC info config: valid=%s supported_count=%s "
-                    "unsupported_count=%s supported=[%s] unsupported=[%s]"
-                ),
-                parsed.get("config_valid"),
-                parsed.get("supported_count"),
-                parsed.get("unsupported_count"),
-                parsed.get("supported_fields"),
-                parsed.get("unsupported_fields"),
-            )
-            _LOGGER.debug("Parsed frame 0x40 MC info config: %s", parsed)
-        elif frame_id == FRAME_VEHICLE_SETTING_CONFIG:
-            parsed = parse_tuning_config_flags(payload)
-            self.last_tuning_config_flags = {
-                name: value
-                for name, _, _, _ in _TUNING_CONFIG_FIELD_LAYOUT
-                if isinstance((value := parsed.get(name)), int)
-            }
-            _LOGGER.info(
-                (
-                    "Parsed frame 0x47 vehicle-setting config: supported_count=%s "
-                    "unsupported_count=%s supported=[%s] unsupported=[%s]"
-                ),
-                parsed.get("supported_count"),
-                parsed.get("unsupported_count"),
-                parsed.get("supported_fields"),
-                parsed.get("unsupported_fields"),
-            )
-            _LOGGER.debug("Parsed frame 0x47 vehicle-setting config: %s", parsed)
-        elif frame_id == FRAME_COMMON_SERVICE:
-            parsed = parse_common_service_config_flags(payload)
-            if parsed.get("config_valid") is True:
-                self.last_common_service_config_flags = {
-                    name: value
-                    for name, _, _, _ in _COMMON_SERVICE_CONFIG_FIELD_LAYOUT
-                    if isinstance((value := parsed.get(name)), int)
+        parsed = self._parse_notification(frame_id, payload)
+        if self.on_frame:
+            # Even empty high-rate notifications count for transport liveness.
+            self.on_frame(frame_id, parsed, payload)
+
+    def _parse_notification(self, frame_id: int, payload: bytes) -> dict | None:
+        """Decode complete frames and keep only validated configuration for this session."""
+        if frame_id in CONFIG_FRAMES:
+            parsed = _parse_capability(payload)
+            if not parsed.get("config_valid") or payload[3] != frame_id:
+                return None
+            if frame_id == FRAME_GENERAL_SETTING_CAPABILITY:
+                self.last_general_setting_capability = parsed
+                self.blank_general_capability = payload[5:] == b"\xff" * 10
+            elif frame_id == FRAME_MC_INFO_CONFIG:
+                flags = {key: int(parsed[key]) for key, *_ in _INFO_CONFIG_FIELD_LAYOUT}
+                self.last_info_config_flags = flags
+                modes, fields = derive_ble5_telemetry_settings(flags)
+                if self._profile_fields and not self.config.get("auto_detect"):
+                    # Keep manual profile exclusions and explicit IMU / TPMS opt-ins.
+                    fields = {
+                        key: enabled
+                        and (key in OPTIONAL_FIELDS or fields.get(key, False))
+                        for key, enabled in self._profile_fields.items()
+                    }
+                self.config.update(modes, supported_fields=fields)
+                self.rpm_mode = modes["rpm_mode"]
+                self.wheel_mode = modes["wheel_mode"]
+            elif frame_id == FRAME_VEHICLE_SETTING_CONFIG:
+                self.last_tuning_config_flags = {
+                    key: int(parsed[key]) for key, *_ in _TUNING_CONFIG_FIELD_LAYOUT
                 }
-            _LOGGER.info(
-                (
-                    "Parsed frame 0x1D common-service config: valid=%s "
-                    "kawasaki_supported=%s rider_supported=%s oil_supported=%s "
-                    "supported_count=%s unsupported_count=%s "
-                    "supported=[%s] unsupported=[%s]"
-                ),
-                parsed.get("config_valid"),
-                parsed.get("kawasaki_service_supported"),
-                parsed.get("rider_setting_supported"),
-                parsed.get("oil_change_supported"),
-                parsed.get("supported_count"),
-                parsed.get("unsupported_count"),
-                parsed.get("supported_fields"),
-                parsed.get("unsupported_fields"),
+            else:
+                self.last_common_service_config_flags = {
+                    key: int(parsed[key])
+                    for key, *_ in _COMMON_SERVICE_CONFIG_FIELD_LAYOUT
+                }
+            return parsed
+        if frame_id == FRAME_GENERAL_SETTINGS:
+            if len(payload) < 15:
+                return None
+            self.last_general = parse_general_settings(
+                payload, self.last_general_setting_capability
             )
-            _LOGGER.debug("Parsed frame 0x1D common-service config: %s", parsed)
-        elif frame_id == FRAME_SERVICE_INDICATOR:
-            parsed = parse_service_indicator(
+            if self.log_1b:
+                _LOGGER.debug("General settings: %s", self.last_general)
+            return self.last_general
+        if frame_id == FRAME_MODEL_INFO:
+            model = parse_model_info(payload)
+            vin = model.get("vin")
+            self.is_er500 = isinstance(vin, str) and vin[3:9] == "ER500F"
+            return model
+        if frame_id == FRAME_METER_INDICATION_INIT:
+            return parse_meter_indication_init(payload)
+        if frame_id == FRAME_PHONE_MODEL:
+            return parse_phone_model(payload)
+        if frame_id == FRAME_EMC_INFO:
+            return parse_emc_info(payload)
+        if frame_id == FRAME_ACK:
+            ack = parse_ack(payload)
+            _LOGGER.debug(
+                "ACK for %s: %s", ack.get("ack_command_name"), ack.get("result_text")
+            )
+            return ack
+        if frame_id == FRAME_SERVICE_INDICATOR:
+            self.last_service_indicator = parse_service_indicator(
                 payload, self.config, self.last_common_service_config_flags
             )
-            self.last_service_indicator = parsed
-            _LOGGER.info(
-                (
-                    "Parsed frame 0x1E service indicator: "
-                    "kawasaki_supported=%s rider_supported=%s oil_supported=%s "
-                    "kawasaki_notify=%s kawasaki_due=%s-%s-%s dist=%s "
-                    "rider_notify=%s rider_due=%s-%s-%s dist=%s "
-                    "oil_notify=%s oil_due=%s-%s-%s dist=%s"
-                ),
-                parsed.get("kawasaki_service_supported"),
-                parsed.get("rider_setting_supported"),
-                parsed.get("oil_change_supported"),
-                parsed.get("kawasaki_service_notify"),
-                parsed.get("kawasaki_service_year"),
-                parsed.get("kawasaki_service_month"),
-                parsed.get("kawasaki_service_day"),
-                parsed.get("kawasaki_service_distance"),
-                parsed.get("rider_setting_notify"),
-                parsed.get("rider_setting_year"),
-                parsed.get("rider_setting_month"),
-                parsed.get("rider_setting_day"),
-                parsed.get("rider_setting_distance"),
-                parsed.get("oil_change_notify"),
-                parsed.get("oil_change_year"),
-                parsed.get("oil_change_month"),
-                parsed.get("oil_change_day"),
-                parsed.get("oil_change_distance"),
-            )
-            _LOGGER.debug("Parsed frame 0x1E service indicator: %s", parsed)
-        elif frame_id == FRAME_VEHICLE_SETTINGS:
-            parsed = parse_vehicle_settings(
+            return self.last_service_indicator
+        if frame_id == FRAME_VEHICLE_SETTINGS:
+            self.last_vehicle_settings = parse_vehicle_settings(
                 payload, self.config, self.last_tuning_config_flags
             )
-            self.last_vehicle_settings = parsed
-            _LOGGER.info(
-                (
-                    "Parsed frame 0x48 vehicle settings: decoded_count=%s "
-                    "decoded=[%s] meter_cap=%s ecu_cap=%s "
-                    "ktrc=%s riding_mode=%s kqs=%s kebc=%s power=%s"
-                ),
-                parsed.get("decoded_count"),
-                parsed.get("decoded_fields"),
-                parsed.get("meter_tuning_capability"),
-                parsed.get("ecu_tuning_capability"),
-                parsed.get("ktrc"),
-                parsed.get("riding_mode"),
-                parsed.get("kqs"),
-                parsed.get("kebc"),
-                parsed.get("power"),
-            )
-            _LOGGER.debug("Parsed frame 0x48 vehicle settings: %s", parsed)
-        elif frame_id == FRAME_RIDING_LOG_MID:
+            return self.last_vehicle_settings
+        if frame_id == FRAME_RIDING_LOG_MID:
             parsed = parse_riding_log_mid(
                 payload, self.rpm_mode, self.wheel_mode, self.config
             )
+            if not parsed:
+                return None
             self.last_riding_log = parsed
-            _LOGGER.debug(
-                "Parsed riding frame rpm=%s speed=%s gear=%s throttle=%s",
-                parsed.get("rpm"),
-                parsed.get("wheel_kph"),
-                parsed.get("gear"),
-                parsed.get("throttle"),
-            )
-        elif frame_id == FRAME_MC_INFO:
-            parsed = parse_mc_info(payload, self.config, self.last_info_config_flags)
-            self.last_mc_info = parsed
-            _LOGGER.info(
-                (
-                    "Parsed frame 0x41 MC info: ecu_battery12V=%s meter_battery12V=%s "
-                    "odometer=%s fuel_gauge=%s"
-                ),
-                parsed.get("ecu_battery12V"),
-                parsed.get("meter_battery12V"),
-                parsed.get("odometer"),
-                parsed.get("fuel_gauge"),
-            )
-            _LOGGER.debug("Parsed MC info frame: %s", parsed)
-        elif frame_id == FRAME_RIDING_LOG_EXT:
-            parsed = parse_riding_log_ext(
+            return parsed
+        if frame_id == FRAME_MC_INFO:
+            if len(payload) < 15 or payload.count(0xFF, 5) == len(payload) - 5:
+                return None
+            self.last_mc_info = parse_mc_info(
                 payload, self.config, self.last_info_config_flags
             )
-            self.last_riding_log_ext = parsed
-            _LOGGER.debug(
-                (
-                    "Parsed frame 0x45 water=%s oil=%s inlet=%s "
-                    "tire_fr=%s tire_rr=%s odometer=%s"
-                ),
-                parsed.get("water_temperature"),
-                parsed.get("oil_temperature"),
-                parsed.get("inlet_air_temperature"),
-                parsed.get("tire_pressure_fr"),
-                parsed.get("tire_pressure_rr"),
-                parsed.get("odometer"),
+            return self.last_mc_info
+        if frame_id == FRAME_RIDING_LOG_EXT:
+            if len(payload) < 21 or payload.count(0xFF, 5) == len(payload) - 5:
+                return None
+            self.last_riding_log_ext = parse_riding_log_ext(
+                payload, self.config, self.last_info_config_flags
             )
-        elif frame_id == FRAME_RIDING_LOG_HIGH:
-            parsed = parse_riding_log_high(payload, self.config)
-            self.last_riding_log_high = parsed
-            _LOGGER.debug(
-                (
-                    "Parsed frame 0x4B rr_stroke=%s fr_stroke=%s "
-                    "ay=%s ax=%s az=%s"
-                ),
-                parsed.get("rr_suspension_stroke"),
-                parsed.get("fr_suspension_stroke"),
-                parsed.get("ay"),
-                parsed.get("ax"),
-                parsed.get("az"),
+            return self.last_riding_log_ext
+        if frame_id == FRAME_RIDING_LOG_HIGH:
+            if len(payload) < 45 or payload.count(0xFF, 3) == len(payload) - 3:
+                return None
+            if not self.config.get("auto_detect") and not any(
+                self.config.get("supported_fields", {}).get(k) for k in HIGH_RATE_FIELDS
+            ):
+                return None
+            self.last_riding_log_high = parse_riding_log_high(
+                payload, {} if self.config.get("auto_detect") else self.config
             )
-        elif frame_id == FRAME_STATUS_REPORT:
-            parsed = parse_status_report(payload)
-            status_type = parsed.get("status_type")
-            if status_type == "block_result":
-                block_id = parsed.get("block_id")
-                block_name = parsed.get("block_name")
-                result_code = parsed.get("result_code")
-                result_text = parsed.get("result_text")
-                if isinstance(block_id, int) and isinstance(result_code, int):
-                    _LOGGER.info(
-                        (
-                            "Parsed frame 0x30 status result: "
-                            "block_id=0x%02X (%s) result=0x%02X (%s)"
-                        ),
-                        block_id,
-                        block_name if isinstance(block_name, str) else _frame_name(block_id),
-                        result_code,
-                        result_text,
-                    )
-                else:
-                    _LOGGER.info("Parsed frame 0x30 status result: %s", parsed)
-            elif status_type == "text_chunks":
-                text = parsed.get("text")
-                _LOGGER.info(
-                    "Parsed frame 0x30 text chunks: %s",
-                    text if isinstance(text, str) and text else parsed,
-                )
-            _LOGGER.debug("Parsed frame 0x30 status report: %s", parsed)
-        elif self.debug:
-            _LOGGER.debug("Unhandled frame 0x%02X bytes=%s", frame_id, payload.hex())
+            return self.last_riding_log_high
+        if frame_id == FRAME_STATUS_REPORT:
+            return parse_status_report(payload)
+        return None
 
-        if self.on_frame:
-            _LOGGER.debug("Dispatching frame 0x%02X to callback", frame_id)
-            self.on_frame(frame_id, parsed, payload)
+
+def _parse_capability(payload: bytes) -> dict:
+    return {
+        FRAME_MC_INFO_CONFIG: parse_info_config_flags,
+        FRAME_GENERAL_SETTING_CAPABILITY: parse_general_setting_capability,
+        FRAME_COMMON_SERVICE: parse_common_service_config_flags,
+        FRAME_VEHICLE_SETTING_CONFIG: parse_tuning_config_flags,
+    }[payload[0]](payload)
 
 
 def _startup_response_matcher(command_id: int) -> tuple[Callable[[bytes], bool], str]:
     """Return a predicate and description for startup response matching."""
-    response_by_same_frame = {
-        FRAME_MODEL_INFO,
-        FRAME_MC_INFO_CONFIG,
-        FRAME_GENERAL_SETTING_CAPABILITY,
-        FRAME_COMMON_SERVICE,
-        FRAME_VEHICLE_SETTING_CONFIG,
-        FRAME_MC_INFO,
-        FRAME_GENERAL_SETTINGS,
-        FRAME_VEHICLE_SETTINGS,
-        FRAME_SERVICE_INDICATOR,
-    }
 
-    if command_id in response_by_same_frame:
-        return (
-            lambda payload, expected=command_id: (payload and payload[0] == expected)
-            or (
-                len(payload) > 3 and payload[0] == FRAME_ACK and payload[3] == expected
-            ),
-            f"frame 0x{command_id:02X} or ACK cmd=0x{command_id:02X}",
-        )
+    def matches(payload: bytes) -> bool:
+        if len(payload) < 5 or len(payload) != payload[1] + 3:
+            return False
+        if command_id in CONFIG_FRAMES:
+            return payload[0] == command_id and payload[3] == command_id
+        if payload[0] == FRAME_ACK:
+            return payload[3] == command_id
+        if command_id in {
+            FRAME_PHONE_MODEL,
+            FRAME_METER_INDICATION_INIT,
+            FRAME_RIDING_LOG_EXT,
+            FRAME_EMC_INFO,
+        }:
+            return False
+        return payload[0] == command_id
 
-    if command_id == FRAME_METER_INDICATION_INIT:
-        # Different app versions have used ACK cmd 0x08 and 0x13 for frame 0x08.
-        return (
-            lambda payload: len(payload) > 3
-            and payload[0] == FRAME_ACK
-            and payload[3] in (0x08, 0x13),
-            "ACK 0x20 cmd in {0x08,0x13} (meter indication)",
-        )
-
-    if command_id in {FRAME_RIDING_LOG_EXT, FRAME_EMC_INFO}:
-        return (
-            lambda payload, expected=command_id: len(payload) > 3
-            and payload[0] == FRAME_ACK
-            and payload[3] == expected,
-            f"ACK 0x20 cmd=0x{command_id:02X}",
-        )
-
-    if command_id == FRAME_PHONE_MODEL:
-        return (
-            lambda payload: bool(payload) and payload[0] == FRAME_ACK,
-            "ACK 0x20",
-        )
-
-    # Fallback: accept either same frame ID or a generic ACK with matching command.
-    return (
-        lambda payload, expected=command_id: (payload and payload[0] == expected)
-        or (len(payload) > 3 and payload[0] == FRAME_ACK and payload[3] == expected),
-        f"frame 0x{command_id:02X} or ACK 0x20 cmd=0x{command_id:02X}",
-    )
+    expected = "capability data" if command_id in CONFIG_FRAMES else "matching reply"
+    return matches, expected
 
 
 def _auto_choose(raw: int, scaled: int, high: int = 20000, max_ok: int = 15000) -> int:
@@ -2203,6 +1747,8 @@ def parse_riding_log_mid(
     data: bytes, rpm_mode: str, wheel_mode: str, cfg: dict
 ) -> dict:
     """Parse frame 0x4A (Riding Log Mid)."""
+    if len(data) < 15 or data[5:7] == b"\xff\xff":
+        return {}
     rpm = parse_rpm(data, rpm_mode)
     wheel_kph = parse_wheel_speed_kph(data, wheel_mode)
     supported = cfg.get("supported_fields", {})
@@ -2313,25 +1859,17 @@ def parse_info_config_flags(data: bytes) -> dict[str, int | str | bool | None]:
     for name, index, mask, shift in _INFO_CONFIG_FIELD_LAYOUT:
         mode = (data[index] & mask) >> shift
         out[name] = mode
-        out[f"{name}_supported"] = mode in (0, 1)
+        out[f"{name}_supported"] = mode in (0, 1) or (
+            name == "wheel_speed" and mode == 2
+        )
 
-    # Mirrors Ble5Value.i.a(...) grouping logic used by the app.
-    def _group_ready(a_idx: int, b_idx: int, flag_idx: int) -> bool:
-        a_raw = data[a_idx] & 0xFF
-        b_raw = data[b_idx] & 0xFF
-        flag = data[flag_idx] & 0xFF
-        return ((a_raw != 0xFF or b_raw != 0xFF) and ((flag & 0x01) == 0))
-
-    config_retry_required = (
-        _group_ready(5, 6, 14) or _group_ready(15, 16, 24) or _group_ready(25, 26, 34)
-    )
+    # Check all three configuration groups.
+    config_retry_required = needs_config_retry(data, 3)
     out["config_retry_required"] = config_retry_required
     out["config_valid"] = not config_retry_required
 
     supported_names = [
-        name
-        for name, _, _, _ in _INFO_CONFIG_FIELD_LAYOUT
-        if isinstance(out.get(name), int) and out[name] in (0, 1)
+        name for name, _, _, _ in _INFO_CONFIG_FIELD_LAYOUT if out[f"{name}_supported"]
     ]
     unsupported_names = [
         name
@@ -2341,14 +1879,16 @@ def parse_info_config_flags(data: bytes) -> dict[str, int | str | bool | None]:
     out["supported_count"] = len(supported_names)
     out["unsupported_count"] = len(unsupported_names)
     out["supported_fields"] = ",".join(supported_names) if supported_names else None
-    out["unsupported_fields"] = ",".join(unsupported_names) if unsupported_names else None
+    out["unsupported_fields"] = (
+        ",".join(unsupported_names) if unsupported_names else None
+    )
     return out
 
 
 def parse_tuning_config_flags(data: bytes) -> dict[str, int | str | bool | None]:
     """Parse frame 0x47 tuning-config support flags (Ble5Value.y)."""
     out: dict[str, int | str | bool | None] = {"frame": "0x47"}
-    if len(data) < 21:
+    if len(data) < 25:
         out["error"] = "short"
         out["raw_len"] = len(data)
         return out
@@ -2357,6 +1897,8 @@ def parse_tuning_config_flags(data: bytes) -> dict[str, int | str | bool | None]
     out["sequence"] = data[2] & 0xFF
     out["related_command"] = data[3] & 0xFF
 
+    out["config_retry_required"] = needs_config_retry(data, 2)
+    out["config_valid"] = not out["config_retry_required"]
     requires_zero = {
         "kqs",
         "kebc",
@@ -2400,7 +1942,9 @@ def parse_tuning_config_flags(data: bytes) -> dict[str, int | str | bool | None]
     out["supported_count"] = len(supported_names)
     out["unsupported_count"] = len(unsupported_names)
     out["supported_fields"] = ",".join(supported_names) if supported_names else None
-    out["unsupported_fields"] = ",".join(unsupported_names) if unsupported_names else None
+    out["unsupported_fields"] = (
+        ",".join(unsupported_names) if unsupported_names else None
+    )
     return out
 
 
@@ -2439,13 +1983,7 @@ def parse_common_service_config_flags(
         else:
             unsupported_names.append(name)
 
-    # Mirrors Ble5Value.u.f11110s semantics in app:
-    # retry_required = ((b5 != 0xFF or b6 != 0xFF) and ((b14 & 0x01) == 0))
-    # app considers valid/usable when retry_required is False.
-    config_retry_required = (
-        (((data[5] & 0xFF) != 0xFF) or ((data[6] & 0xFF) != 0xFF))
-        and ((data[14] & 0x01) == 0)
-    )
+    config_retry_required = needs_config_retry(data, 1)
     out["config_retry_required"] = config_retry_required
     out["config_valid"] = not config_retry_required
     out["kawasaki_service_supported"] = (
@@ -2510,7 +2048,7 @@ def parse_mc_info(
     """Parse frame 0x41 (MC info / vehicle snapshot)."""
     out: dict[str, float | int | str | None] = {"frame": "0x41"}
     supported = cfg.get("supported_fields", {})
-    config_flags = cfg.get("info_config_flags", {})
+    config_flags = cfg.get("info_config_flags") or {}
 
     def gate(flag: str, expected: int = 0) -> bool:
         value: int | None = None
@@ -2532,28 +2070,28 @@ def parse_mc_info(
         total_fuel_consumed = raw * 0.01
 
     ecu_battery12v: float | None = None
-    if len(data) > 14 and gate("ecu_battery12V", 0):
+    if len(data) > 14 and data[14] != 0xFF and gate("ecu_battery12V", 0):
         ecu_battery12v = ((data[14] & 0xFF) * 20.0) / 256.0
 
     odometer: int | None = None
-    if len(data) > 29 and gate("odometer", 0):
+    if len(data) > 29 and data[27:30] != b"\xff" * 3 and gate("odometer", 0):
         odometer = (
-            ((data[27] & 0x0F) << 16)
-            | ((data[28] & 0xFF) << 8)
-            | (data[29] & 0xFF)
+            ((data[27] & 0x0F) << 16) | ((data[28] & 0xFF) << 8) | (data[29] & 0xFF)
         )
 
     fuel_gauge: int | None = None
-    if len(data) > 30 and gate("fuel_gauge", 0):
+    if len(data) > 30 and (gate("fuel_gauge", 0) or gate("fuel_gauge", 1)):
         fuel_gauge = data[30] & 0x0F
+        if fuel_gauge == 15:
+            fuel_gauge = None
 
     average_fuel_mileage: float | None = None
     if len(data) > 33 and gate("average_fuel_mileage", 0):
         raw = ((data[32] & 0x03) << 8) | (data[33] & 0xFF)
-        average_fuel_mileage = raw * 0.1
+        average_fuel_mileage = raw * 0.1 if raw != 1023 else None
 
     meter_battery12v: float | None = None
-    if len(data) > 34 and gate("meter_battery12V", 0):
+    if len(data) > 34 and data[34] != 0xFF and gate("meter_battery12V", 0):
         meter_battery12v = (data[34] & 0xFF) * 0.1
 
     trip_a: float | None = None
@@ -2581,6 +2119,8 @@ def parse_mc_info(
     range_value: int | None = None
     if len(data) > 48 and gate("range", 0):
         range_value = ((data[47] & 0x03) << 8) | (data[48] & 0xFF)
+        if range_value == 1023:
+            range_value = None
 
     fuel_consumption: float | None = None
     if len(data) > 50 and gate("fuel_consumption", 0):
@@ -2622,7 +2162,7 @@ def parse_riding_log_ext(
     """Parse frame 0x45 (riding-log extended metrics)."""
     out: dict[str, float | int | str | None] = {"frame": "0x45"}
     supported = cfg.get("supported_fields", {})
-    config_flags = cfg.get("info_config_flags", {})
+    config_flags = cfg.get("info_config_flags") or {}
 
     def gate(flag: str | tuple[str, ...], expected: int) -> bool:
         keys = (flag,) if isinstance(flag, str) else flag
@@ -2682,7 +2222,7 @@ def parse_riding_log_ext(
     low_battery_voltage_rr: int | None = None
 
     if len(data) > 49:
-        tpms_disabled = bool(data[45] & 0x01) or bool(data[46] & 0x01)
+        tpms_disabled = 0xFF in data[45:47]
         front_raw = data[47] & 0xFF
         rear_raw = data[48] & 0xFF
 
@@ -2691,20 +2231,26 @@ def parse_riding_log_ext(
         if not tpms_disabled and rear_raw != 0xFF:
             tire_pressure_rr = (rear_raw * 1.373) + 100.0
 
-        if not tpms_disabled:
+        if not tpms_disabled and data[49] != 0xFF:
             warn = data[49] & 0xFF
             air_pressure_drop_fr = warn & 0x01
             air_pressure_drop_rr = (warn >> 1) & 0x01
             low_battery_voltage_fr = (warn >> 2) & 0x01
             low_battery_voltage_rr = (warn >> 3) & 0x01
 
-    odometer: int | None = None
-    if len(data) > 59 and gate("odometer", 0):
-        odometer = (
-            ((data[57] & 0x0F) << 16)
-            | ((data[58] & 0xFF) << 8)
-            | (data[59] & 0xFF)
-        )
+    # An omitted or empty meter block must not erase the 0x41 snapshot.
+    # The supported fields on the longer 0x45 have different end offsets.
+    if len(data) >= 60 and data[55:57] != b"\xff\xff":
+        if gate("odometer", 0) and data[57:60] != b"\xff" * 3:
+            out["odometer"] = ((data[57] & 0x0F) << 16) | (data[58] << 8) | data[59]
+        if len(data) >= 61 and (gate("fuel_gauge", 0) or gate("fuel_gauge", 1)):
+            gauge = data[60] & 0x0F
+            out["fuel_gauge"] = gauge if gauge != 15 else None
+        if len(data) >= 64 and gate("average_fuel_mileage", 0):
+            mileage = ((data[62] & 3) << 8) | data[63]
+            out["average_fuel_mileage"] = mileage * 0.1 if mileage != 1023 else None
+        if len(data) >= 65 and gate("meter_battery12V", 0):
+            out["meter_battery12V"] = data[64] * 0.1 if data[64] != 0xFF else None
 
     out.update(
         {
@@ -2720,12 +2266,15 @@ def parse_riding_log_ext(
             "air_pressure_drop_rr": air_pressure_drop_rr,
             "low_battery_voltage_fr": low_battery_voltage_fr,
             "low_battery_voltage_rr": low_battery_voltage_rr,
-            "odometer": odometer,
         }
     )
 
     for key, is_supported in supported.items():
-        if not is_supported and key in out:
+        if (
+            not is_supported
+            and key in out
+            and not (cfg.get("auto_detect") and key in OPTIONAL_FIELDS)
+        ):
             out[key] = None
     return out
 
@@ -2817,15 +2366,17 @@ def parse_riding_log_high(data: bytes, cfg: dict) -> dict[str, float | str | Non
 def parse_general_setting_capability(
     data: bytes,
 ) -> dict[str, int | str | bool | None]:
-    """Parse frame 0x1A (general-setting capability/config flags)."""
+    """Parse 0x1A, including the second capability group from Rideology 2.12."""
     out: dict[str, int | str | bool | None] = {"frame": "0x1A"}
     if len(data) < 15:
         out["error"] = "short"
         out["raw_len"] = len(data)
         return out
 
-    # Mirrors Ble5Value.b parsing in app code (ug/a.java case 2).
-    shift_lamp_type = (data[7] & 0xC0) >> 6
+    if 15 < len(data) < 25:
+        return {**out, "error": "short", "raw_len": len(data)}
+    general_setting_mode = (data[7] & 0xC0) >> 6
+    shift_lamp_type = data[7] & 0x03
     shift_lamp_level_max = data[8] & 0xFF
     shift_lamp_level_min = data[9] & 0xFF
 
@@ -2843,26 +2394,19 @@ def parse_general_setting_capability(
     meter_indicator_subcap_3 = (data[13] & 0xC0) >> 6
     meter_indicator_subcap_4 = (data[13] & 0x30) >> 4
 
-    # Mirrors Ble5Value.b.f10977p semantics in app:
-    # retry_required = ((b5 != 0xFF or b6 != 0xFF) and ((b14 & 0x01) == 0))
-    # app considers valid/usable when retry_required is False.
-    config_retry_required = (
-        (((data[5] & 0xFF) != 0xFF) or ((data[6] & 0xFF) != 0xFF))
-        and ((data[14] & 0x01) == 0)
-    )
+    config_retry_required = needs_config_retry(data, 2 if len(data) >= 25 else 1)
     config_valid = not config_retry_required
-
-    shift_lamp_level_supported = (
-        config_valid
-        and 1 <= shift_lamp_level_min <= 61
-        and 1 <= shift_lamp_level_max <= 61
-        and shift_lamp_level_min <= shift_lamp_level_max
+    shift_lamp_level_supported = config_valid and (
+        shift_lamp_type == 0
+        or (shift_lamp_type == 3 and 1 <= shift_lamp_level_min <= 61)
     )
 
     out.update(
         {
             "config_valid": config_valid,
             "config_retry_required": config_retry_required,
+            "general_setting_mode": general_setting_mode,
+            "clock_sync_supported": config_valid and general_setting_mode == 0,
             "shift_lamp_type": shift_lamp_type,
             "shift_lamp_level_min": shift_lamp_level_min,
             "shift_lamp_level_max": shift_lamp_level_max,
@@ -2898,7 +2442,7 @@ def parse_service_indicator(
     out["sequence"] = data[2] & 0xFF
     out["related_command"] = data[3] & 0xFF
 
-    config_flags = cfg.get("common_service_config_flags", {})
+    config_flags = cfg.get("common_service_config_flags") or {}
 
     def _flag(name: str) -> int | None:
         if common_flags and isinstance(common_flags.get(name), int):
@@ -2940,7 +2484,9 @@ def parse_service_indicator(
         return None if byte_val == 0xFF else ((byte_val & 0xF0) >> 4)
 
     kawasaki_service_setting_capability = (
-        (data[7] & 0xFF) if _gate_capability("kawasaki_service_setting_capability") else None
+        (data[7] & 0xFF)
+        if _gate_capability("kawasaki_service_setting_capability")
+        else None
     )
     kawasaki_service_notify = (
         _decode_notify(data[8]) if _gate_zero("kawasaki_service_notify") else None
@@ -2986,12 +2532,8 @@ def parse_service_indicator(
     oil_change_month = (
         _decode_month(data[28]) if _gate_zero("oil_change_month") else None
     )
-    oil_change_day = (
-        _decode_day(data[29]) if _gate_zero("oil_change_day") else None
-    )
-    oil_change_year = (
-        _decode_year(data[30]) if _gate_zero("oil_change_year") else None
-    )
+    oil_change_day = _decode_day(data[29]) if _gate_zero("oil_change_day") else None
+    oil_change_year = _decode_year(data[30]) if _gate_zero("oil_change_year") else None
     oil_change_distance = (
         _decode_dist(32, 33, 34) if _gate_zero("oil_change_distance") else None
     )
@@ -3045,7 +2587,7 @@ def parse_vehicle_settings(
     out["sequence"] = data[2] & 0xFF
     out["related_command"] = data[3] & 0xFF
 
-    config_flags = cfg.get("tuning_config_flags", {})
+    config_flags = cfg.get("tuning_config_flags") or {}
 
     def _flag(name: str) -> int | None:
         if tuning_flags and isinstance(tuning_flags.get(name), int):
@@ -3105,7 +2647,11 @@ def parse_vehicle_settings(
             kecs_mode = data[10] & 0x07
 
     kecs_load_adjustment: int | None = None
-    if len(data) > 11 and (data[11] & 0xFF) != 0xFF and _gate_zero("kecs_load_adjustment"):
+    if (
+        len(data) > 11
+        and (data[11] & 0xFF) != 0xFF
+        and _gate_zero("kecs_load_adjustment")
+    ):
         kecs_load_adjustment = data[11] & 0x0F
 
     kecs_damping_fr_com: int | None = None
@@ -3192,7 +2738,9 @@ def parse_general_settings(
         out["shift_lamp_rpm"] = None
     else:
         out["shift_lamp_status"] = shift_status_raw
-        out["shift_lamp_level"] = shift_level_raw if 1 <= shift_level_raw <= 61 else None
+        out["shift_lamp_level"] = (
+            shift_level_raw if 1 <= shift_level_raw <= 61 else None
+        )
         out["shift_lamp_rpm"] = (
             ((shift_level_raw - 1) * 250 + 3000) if 1 <= shift_level_raw <= 61 else None
         )
@@ -3242,10 +2790,15 @@ def parse_ack(data: bytes) -> dict[str, int | str | None]:
         ack_command = data[3] & 0xFF
         out["ack_command"] = ack_command
         out["ack_command_name"] = _frame_name(ack_command)
-    if len(data) > 7:
-        out["result_code"] = data[7] & 0xFF
-    elif len(data) > 4:
-        out["result_code"] = data[4] & 0xFF
+    # Long ACKs echo the command payload. Byte 7 can be a character, an
+    # enable flag, or a request type. Only short ACKs have a standalone code.
+    if len(data) == 5 and out.get("ack_command") == FRAME_EMC_INFO and data[4] == 1:
+        # 0x42 requests use tail 1. Rideology advances on this ACK.
+        out["result_text"] = "acknowledged"
+    elif len(data) == 5:
+        out["result_code"] = data[4]
+    elif len(data) > 5:
+        out["result_text"] = "echo"
     result_code = out.get("result_code")
     if isinstance(result_code, int):
         out["result_text"] = _ack_result_text(result_code)

@@ -32,17 +32,15 @@
     ]
   ],
   "control_write_with_response": true,
-  "debug_frames": true,
-  "log_all_frames": true,
+  "debug_frames": false,
+  "log_all_frames": false,
   "require_startup_responses": true,
   "startup_no_wait_frames": [
     "0x42"
   ],
   "startup_wait_timeout_s": 3.0,
-  "startup_wait_poll_s": 0.05,
   "startup_retries": 3,
   "startup_retry_delay_s": 1.0,
-  "max_pending_frames": 512,
   "phone_model": "HomeAssistant",
   "startup_delay_s": 1.0,
   "startup_inter_frame_delay_s": 0.2,

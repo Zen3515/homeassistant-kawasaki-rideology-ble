@@ -8,13 +8,21 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, Platform
 from homeassistant.core import HomeAssistant
 
-from .config import async_load_model_config
-from .const import CONF_MODEL, CONF_PREFERRED_PROXY_SOURCE
+from .config import async_load_model_config, restore_capabilities
+from .const import (
+    CLOCK_AUTO,
+    CLOCK_OFF,
+    CONF_BATTERY_INTERVAL,
+    CONF_CAPABILITIES,
+    CONF_CLOCK_SYNC,
+    CONF_MODEL,
+    CONF_PREFERRED_PROXY_SOURCE,
+)
 from .coordinator import KawasakiCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.SENSOR]
+PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BUTTON]
 
 type KawasakiConfigEntry = ConfigEntry[KawasakiCoordinator]
 
@@ -41,12 +49,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: KawasakiConfigEntry) -> 
         return False
 
     config = await async_load_model_config(hass, model)
+    restore_capabilities(config, entry.data.get(CONF_CAPABILITIES, {}))
+    fallback = CLOCK_AUTO if config.get("startup_time_sync") else CLOCK_OFF
+    config[CONF_CLOCK_SYNC] = entry.data.get(CONF_CLOCK_SYNC, fallback)
+    config[CONF_BATTERY_INTERVAL] = entry.data.get(CONF_BATTERY_INTERVAL, 0)
     coordinator = KawasakiCoordinator(
         hass,
         address=address,
         model=model,
         config=config,
         preferred_proxy_source=preferred_proxy_source,
+        config_entry=entry,
     )
     await coordinator.async_start()
     entry.runtime_data = coordinator
@@ -62,5 +75,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: KawasakiConfigEntry) ->
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok and entry.runtime_data:
         await entry.runtime_data.async_stop()
-    _LOGGER.debug("Finished unload for entry %s with unload_ok=%s", entry.entry_id, unload_ok)
+    _LOGGER.debug(
+        "Finished unload for entry %s with unload_ok=%s", entry.entry_id, unload_ok
+    )
     return unload_ok

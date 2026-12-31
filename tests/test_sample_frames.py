@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
-from pathlib import Path
 import sys
 import types
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 
 def _install_bleak_stubs() -> None:
@@ -52,14 +53,21 @@ def _install_bleak_stubs() -> None:
 
 
 def _load_parser_module():
-    _install_bleak_stubs()
     repo_root = Path(__file__).resolve().parents[1]
     module_path = repo_root / "custom_components" / "kawasaki" / "kawi_ble5_client.py"
-    spec = importlib.util.spec_from_file_location("kawi_ble5_client_under_test", module_path)
+    package = types.ModuleType("kawasaki_test")
+    package.__path__ = [str(module_path.parent)]
+    sys.modules[package.__name__] = package
+    spec = importlib.util.spec_from_file_location(
+        "kawasaki_test.kawi_ble5_client", module_path
+    )
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to load module from {module_path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with patch.dict(sys.modules):
+        _install_bleak_stubs()
+        spec.loader.exec_module(module)
+    sys.modules[spec.name] = module
     return module
 
 
@@ -176,11 +184,11 @@ class TestSampleFrames(unittest.TestCase):
 
     def test_ack_frames_20(self) -> None:
         expected = {
-            "20_a": (0x1B, "accepted"),
-            "20_b": (0x08, "rejected_or_unsupported"),
-            "20_c": (0x0B, "error_0x48"),
-            "20_d": (0x48, "accepted"),
-            "20_e": (0x1E, "accepted"),
+            "20_a": (0x1B, "echo"),
+            "20_b": (0x08, "echo"),
+            "20_c": (0x0B, "echo"),
+            "20_d": (0x48, "echo"),
+            "20_e": (0x1E, "echo"),
             "20_f": (0x03, "accepted"),
             "20_g": (0x40, "accepted"),
             "20_h": (0x1A, "accepted"),
@@ -188,7 +196,7 @@ class TestSampleFrames(unittest.TestCase):
             "20_j": (0x47, "accepted"),
             "20_k": (0x41, "accepted"),
             "20_l": (0x45, "accepted"),
-            "20_m": (0x42, "rejected_or_unsupported"),
+            "20_m": (0x42, "acknowledged"),
         }
         for key, (ack_command, result_text) in expected.items():
             with self.subTest(frame=key):
@@ -324,11 +332,13 @@ class TestSampleFrames(unittest.TestCase):
 
         for key in ("45_a", "45_b", "45_c", "45_d", "45_e"):
             with self.subTest(frame=key):
-                frame_45 = self.mod.parse_riding_log_ext(_hx(self.sample[key]), cfg, info_flags)
+                frame_45 = self.mod.parse_riding_log_ext(
+                    _hx(self.sample[key]), cfg, info_flags
+                )
                 self.assertEqual(frame_45["frame"], "0x45")
                 self.assertEqual(frame_45["water_temperature"], 40)
                 self.assertEqual(frame_45["inlet_air_temperature"], 36)
-                self.assertIsNone(frame_45["odometer"])
+                self.assertNotIn("odometer", frame_45)
                 self.assertIsNone(frame_45["tire_pressure_fr"])
 
         frame_48 = self.mod.parse_vehicle_settings(

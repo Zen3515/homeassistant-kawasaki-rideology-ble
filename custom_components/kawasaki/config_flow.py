@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 import voluptuous as vol
-
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
     async_current_scanners,
@@ -16,10 +15,17 @@ from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_ADDRESS
 
 from .const import (
+    CLOCK_OFF,
+    CLOCK_OPTIONS,
+    CLOCK_TEST,
+    CONF_BATTERY_INTERVAL,
+    CONF_CAPABILITIES,
+    CONF_CLOCK_SYNC,
     CONF_MODEL,
     CONF_PREFERRED_PROXY_SOURCE,
     DOMAIN,
     MODEL_NAMES,
+    MODEL_Z500,
     NAME_PREFIXES,
 )
 
@@ -77,7 +83,9 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
                 " (saved)"
             )
 
-        for source, label in sorted(by_source.items(), key=lambda item: item[1].lower()):
+        for source, label in sorted(
+            by_source.items(), key=lambda item: item[1].lower()
+        ):
             choices[source] = label
 
         return choices
@@ -87,6 +95,8 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
         *,
         address: str,
         model: str | None = None,
+        clock_sync: str = CLOCK_OFF,
+        battery_interval: int = 0,
         preferred_proxy_source: str | None = None,
     ) -> vol.Schema:
         proxy_choices = self._proxy_choices(address, preferred_proxy_source)
@@ -100,6 +110,19 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_PREFERRED_PROXY_SOURCE,
                     default=preferred_proxy_source or AUTO_PROXY_SOURCE,
                 ): vol.In(proxy_choices),
+                vol.Required(CONF_CLOCK_SYNC, default=clock_sync): vol.In(
+                    CLOCK_OPTIONS
+                ),
+                vol.Required(
+                    CONF_BATTERY_INTERVAL, default=str(battery_interval)
+                ): vol.In(
+                    {
+                        "0": "Off",
+                        "30": "30 seconds",
+                        "60": "1 minute",
+                        "300": "5 minutes",
+                    }
+                ),
             }
         )
 
@@ -175,24 +198,41 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
         if address is None:
             return self.async_abort(reason="no_devices_found")
 
-        if user_input is not None:
+        errors = self._validate_options(user_input)
+        if user_input is not None and not errors:
             model = user_input[CONF_MODEL]
             preferred_proxy_source = user_input[CONF_PREFERRED_PROXY_SOURCE]
             await self.async_set_unique_id(address, raise_on_progress=False)
             self._abort_if_unique_id_configured()
             name = self._name or MODEL_NAMES.get(model, model)
-            data: dict[str, Any] = {CONF_ADDRESS: address, CONF_MODEL: model}
+            data: dict[str, Any] = {
+                CONF_ADDRESS: address,
+                CONF_MODEL: model,
+                CONF_CLOCK_SYNC: user_input.get(CONF_CLOCK_SYNC, CLOCK_OFF),
+                CONF_BATTERY_INTERVAL: int(user_input.get(CONF_BATTERY_INTERVAL, 0)),
+            }
             if preferred_proxy_source != AUTO_PROXY_SOURCE:
                 data[CONF_PREFERRED_PROXY_SOURCE] = preferred_proxy_source
             return self.async_create_entry(title=name, data=data)
 
         return self.async_show_form(
             step_id="model",
+            errors=errors,
             data_schema=self._model_schema(
                 address=address,
                 preferred_proxy_source=self._preferred_proxy_source,
             ),
         )
+
+    @staticmethod
+    def _validate_options(user_input: dict[str, Any] | None) -> dict[str, str]:
+        if (
+            user_input
+            and user_input.get(CONF_CLOCK_SYNC) == CLOCK_TEST
+            and user_input[CONF_MODEL] != MODEL_Z500
+        ):
+            return {CONF_CLOCK_SYNC: "test_requires_z500"}
+        return {}
 
     async def async_step_reconfigure(
         self, user_input: dict[str, Any] | None = None
@@ -204,11 +244,16 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="no_devices_found")
 
         current_proxy_source = entry.data.get(CONF_PREFERRED_PROXY_SOURCE)
-        if user_input is not None:
+        errors = self._validate_options(user_input)
+        if user_input is not None and not errors:
             updated_data: dict[str, Any] = {
                 **entry.data,
                 CONF_MODEL: user_input[CONF_MODEL],
+                CONF_CLOCK_SYNC: user_input.get(CONF_CLOCK_SYNC, CLOCK_OFF),
+                CONF_BATTERY_INTERVAL: int(user_input.get(CONF_BATTERY_INTERVAL, 0)),
             }
+            if entry.data.get(CONF_MODEL) != user_input[CONF_MODEL]:
+                updated_data.pop(CONF_CAPABILITIES, None)
             preferred_proxy_source = user_input[CONF_PREFERRED_PROXY_SOURCE]
             if preferred_proxy_source == AUTO_PROXY_SOURCE:
                 updated_data.pop(CONF_PREFERRED_PROXY_SOURCE, None)
@@ -218,9 +263,12 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="reconfigure",
+            errors=errors,
             data_schema=self._model_schema(
                 address=address,
                 model=entry.data.get(CONF_MODEL),
+                clock_sync=entry.data.get(CONF_CLOCK_SYNC, CLOCK_OFF),
+                battery_interval=entry.data.get(CONF_BATTERY_INTERVAL, 0),
                 preferred_proxy_source=current_proxy_source,
             ),
             description_placeholders={"name": entry.title},
