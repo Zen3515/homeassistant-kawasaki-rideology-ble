@@ -6,7 +6,8 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import device_registry as dr
 
 from .config import async_load_model_config, restore_capabilities
 from .const import (
@@ -17,12 +18,13 @@ from .const import (
     CONF_CLOCK_SYNC,
     CONF_MODEL,
     CONF_PREFERRED_PROXY_SOURCE,
+    DOMAIN,
 )
 from .coordinator import KawasakiCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BUTTON]
+PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON]
 
 type KawasakiConfigEntry = ConfigEntry[KawasakiCoordinator]
 
@@ -61,10 +63,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: KawasakiConfigEntry) -> 
         preferred_proxy_source=preferred_proxy_source,
         config_entry=entry,
     )
-    await coordinator.async_start()
     entry.runtime_data = coordinator
-
+    # Register entities before connecting. A platform setup failure must not
+    # leave a background Bluetooth session running for a failed entry.
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # Entities can register before the first Bluetooth session finishes.
+    applied: dict[str, str] = {}
+
+    @callback
+    def update_device() -> None:
+        metadata = coordinator.device_metadata
+        if not metadata or applied == metadata:
+            return
+        registry = dr.async_get(hass)
+        # Device identifiers can be shared across config entries.
+        device = next(
+            (
+                item
+                for item in dr.async_entries_for_config_entry(registry, entry.entry_id)
+                if (DOMAIN, address) in item.identifiers
+            ),
+            None,
+        )
+        if device:
+            registry.async_update_device(device.id, **metadata)
+            applied.clear()
+            applied.update(metadata)
+
+    entry.async_on_unload(coordinator.async_add_listener(update_device))
+    update_device()
+    await coordinator.async_start()
     _LOGGER.debug("Finished setup for entry %s", entry.entry_id)
     return True
 

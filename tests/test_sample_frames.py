@@ -75,7 +75,7 @@ def _hx(value: str) -> bytes:
     return bytes.fromhex(value)
 
 
-class TestSampleFrames(unittest.TestCase):
+class TestSampleFrames(unittest.IsolatedAsyncioTestCase):
     """Parser regression coverage for observed on-bike sample frames."""
 
     @classmethod
@@ -133,6 +133,56 @@ class TestSampleFrames(unittest.TestCase):
             "4B_12": "4b2aa6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
         }
 
+    async def test_z500_startup_replay_with_and_without_extended_log_ack(self):
+        """The temperature stream may survive a missing 0x45 acknowledgement."""
+        for ack in (True, False):
+            with self.subTest(ack=ack):
+                replies = {
+                    0x03: ("20_f", "03"),
+                    0x40: ("20_g", "40"),
+                    0x1A: ("20_h", "1A"),
+                    0x1D: ("20_i", "1D"),
+                    0x47: ("20_j", "47"),
+                    0x0B: ("20_c",),
+                    0x41: ("20_k", "41"),
+                    0x1B: ("20_a", "30_a", "1B"),
+                    0x48: ("20_d", "30_b", "48"),
+                    0x1E: ("20_e", "30_c", "30_d", "30_e", "1E"),
+                    0x08: ("20_b",),
+                    0x45: ("20_l", "45_a") if ack else ("45_a",),
+                    0x42: ("20_m", "42_b"),
+                }
+                client = self.mod.KawiBle5Client(
+                    config={
+                        "startup_inter_frame_delay_s": 0,
+                        "startup_wait_timeout_s": 0.01,
+                        "startup_no_wait_frames": [0x42],
+                    }
+                )
+                sent = []
+
+                async def send(packet):
+                    sent.append(packet[0])
+                    if packet[0] == 0x1B:
+                        self.assertEqual(
+                            packet, self.mod._build_general_settings_request_frame()
+                        )
+                    for key in replies[packet[0]]:
+                        client._handle_notify(1, bytearray.fromhex(self.sample[key]))
+
+                client.async_send = send
+                await client.async_startup_sequence()
+                self.assertEqual(sent, list(replies))
+                self.assertTrue(client.is_er500)
+                self.assertEqual(client.last_mc_info["ecu_battery12V"], 12.34375)
+                self.assertEqual(client.last_riding_log_ext["water_temperature"], 40)
+                self.assertEqual(
+                    client.last_riding_log_ext["inlet_air_temperature"], 36
+                )
+                self.assertFalse(
+                    client.last_general_setting_capability["clock_sync_supported"]
+                )
+
     def test_model_info_frame_03(self) -> None:
         parsed = self.mod.parse_model_info(_hx(self.sample["03"]))
         self.assertEqual(parsed["frame"], "0x03")
@@ -189,13 +239,13 @@ class TestSampleFrames(unittest.TestCase):
             "20_c": (0x0B, "echo"),
             "20_d": (0x48, "echo"),
             "20_e": (0x1E, "echo"),
-            "20_f": (0x03, "accepted"),
-            "20_g": (0x40, "accepted"),
-            "20_h": (0x1A, "accepted"),
-            "20_i": (0x1D, "accepted"),
-            "20_j": (0x47, "accepted"),
-            "20_k": (0x41, "accepted"),
-            "20_l": (0x45, "accepted"),
+            "20_f": (0x03, "acknowledged"),
+            "20_g": (0x40, "acknowledged"),
+            "20_h": (0x1A, "acknowledged"),
+            "20_i": (0x1D, "acknowledged"),
+            "20_j": (0x47, "acknowledged"),
+            "20_k": (0x41, "acknowledged"),
+            "20_l": (0x45, "acknowledged"),
             "20_m": (0x42, "acknowledged"),
         }
         for key, (ack_command, result_text) in expected.items():
@@ -278,7 +328,7 @@ class TestSampleFrames(unittest.TestCase):
         frame_40 = self.mod.parse_info_config_flags(_hx(self.sample["40"]))
         self.assertTrue(frame_40["config_valid"])
         self.assertEqual(frame_40["supported_count"], 8)
-        self.assertEqual(frame_40["unsupported_count"], 28)
+        self.assertEqual(frame_40["unsupported_count"], 31)
         self.assertIn("ecu_battery12V", frame_40["supported_fields"])
         self.assertIn("inlet_air_temperature", frame_40["supported_fields"])
 

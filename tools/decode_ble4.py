@@ -7,6 +7,7 @@ import argparse
 import csv
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(
@@ -31,7 +32,16 @@ def main() -> int:
         default="primary",
         help="Characteristic for --hex",
     )
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Count notifications by channel, frame and observed logging codes without printing readings",
+    )
     args = parser.parse_args()
+    if args.summary and not args.csv:
+        parser.error("--summary requires --csv")
+    counts: Counter[tuple[str, str, int | None, int | None]] = Counter()
+    rates = (None, None)
     profile = MODEL_PROFILES[args.model]
     channels = {
         "primary": False,
@@ -41,6 +51,7 @@ def main() -> int:
     }
 
     def emit(line: int, channel: str, raw: str) -> bool:
+        nonlocal rates
         key = channel.strip().lower()
         if key not in channels:
             parser.error(
@@ -53,6 +64,12 @@ def main() -> int:
         if len(data) < 2 or data[1] + 2 != len(data):
             parser.error(f"Invalid BLE4 length on line {line}")
         values = parse_telemetry(args.model, data, stream=channels[key])
+        if args.summary:
+            if "logging_rate" in values:
+                rates = (values["logging_rate"], values.get("normal_logging_rate"))
+            kind = "stream" if channels[key] else "primary"
+            counts[(kind, f"0x{data[0]:02X}", *rates)] += 1
+            return True
         if not values:
             return False
         print(
@@ -79,6 +96,19 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    for (channel, frame, high, normal), total in counts.items():
+        print(
+            json.dumps(
+                {
+                    "channel": channel,
+                    "frame": frame,
+                    "logging_rate": high,
+                    "normal_logging_rate": normal,
+                    "count": total,
+                },
+                sort_keys=True,
+            )
+        )
     return 0
 
 

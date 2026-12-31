@@ -19,7 +19,7 @@ jobs:
   build:
     if: github.event.created
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     outputs:
       commit: ${{ steps.build.outputs.commit }}
     steps:
@@ -29,7 +29,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - name: Test the tag and package the HACS integration
         id: build
         run: |
@@ -42,6 +42,22 @@ jobs:
           fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           sha256sum kawasaki.zip > kawasaki.zip.sha256
+      - name: Test the packaged integration with Home Assistant Core
+        run: |
+          set -euo pipefail
+          # Match the Bluetooth, USB and Supervisor manifests of this Core release.
+          python -m pip install \
+            homeassistant==2026.12.2 bleak==3.0.2 bleak-retry-connector==4.7.1 \
+            bluetooth-adapters==2.4.0 bluetooth-auto-recovery==1.6.4 \
+            bluetooth-data-tools==1.29.24 dbus-fast==5.2.0 habluetooth==7.2.1 \
+            aiousbwatcher==1.1.2 serialx==1.15.1 aiohasupervisor==0.11.0 ifaddr==0.2.0
+          test_dir=$(mktemp -d)
+          mkdir -p "$test_dir/custom_components/kawasaki"
+          unzip -q kawasaki.zip -d "$test_dir/custom_components/kawasaki"
+          cp -R tests "$test_dir/"
+          cd "$test_dir"
+          python -B -c "import homeassistant, custom_components.kawasaki"
+          python -B -m unittest discover -s tests
       - uses: actions/upload-artifact@v6
         with:
           name: kawasaki

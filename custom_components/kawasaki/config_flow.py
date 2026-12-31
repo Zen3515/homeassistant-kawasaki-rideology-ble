@@ -14,8 +14,9 @@ from homeassistant.components.bluetooth import (
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_ADDRESS
 
-from .ble4 import MODEL_PROFILES, PROFILES
+from .ble4 import CLOCK_MODELS, MODEL_PROFILES, PROFILES
 from .const import (
+    CLOCK_BLE4_TEST,
     CLOCK_OFF,
     CLOCK_OPTIONS,
     CLOCK_TEST,
@@ -155,7 +156,12 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
         self._discovery_info = discovery_info
         self._address = discovery_info.address
         self._name = name or discovery_info.address
-        self._preferred_proxy_source = getattr(discovery_info, "source", None)
+        # A passive scanner can discover the bike but cannot host a GATT session.
+        self._preferred_proxy_source = (
+            discovery_info.source
+            if getattr(discovery_info, "connectable", False)
+            else None
+        )
         await self.async_set_unique_id(discovery_info.address)
         self._abort_if_unique_id_configured()
         return await self.async_step_bluetooth_confirm()
@@ -168,7 +174,6 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
             return await self.async_step_model()
 
         name = self._name or "Kawasaki"
-        self._set_confirm_only()
         self.context["title_placeholders"] = {"name": name}
         return self.async_show_form(
             step_id="bluetooth_confirm",
@@ -251,6 +256,10 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
             and user_input[CONF_MODEL] != MODEL_Z500
         ):
             return {CONF_CLOCK_SYNC: "test_requires_z500"}
+        if user_input and user_input.get(CONF_CLOCK_SYNC) == CLOCK_BLE4_TEST:
+            if user_input[CONF_MODEL] not in CLOCK_MODELS | {MODEL_AUTO}:
+                return {CONF_CLOCK_SYNC: "ble4_test_requires_meter"}
+            return {}
         if (
             user_input
             and user_input[CONF_MODEL] in MODEL_PROFILES

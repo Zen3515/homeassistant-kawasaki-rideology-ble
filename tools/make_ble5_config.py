@@ -30,8 +30,10 @@ from capabilities import (  # noqa: E402
     COMMON_SERVICE_CONFIG_LAYOUT,
     INFO_CONFIG_LAYOUT,
     TUNING_CONFIG_LAYOUT,
+    VALIDITY_LAYOUT,
     config_retry_required,
     derive_ble5_telemetry_settings,
+    valid_capability_source,
 )
 
 HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
@@ -55,7 +57,7 @@ def _validate_frame(blob: bytes, expected: int, groups: int) -> None:
         len(blob) < 5 + 10 * groups
         or len(blob) != blob[1] + 3
         or blob[0] != expected
-        or blob[3] != expected
+        or not valid_capability_source(blob)
     ):
         raise ValueError(f"Expected a full 0x{expected:02X} notification")
     if config_retry_required(blob, groups):
@@ -69,6 +71,8 @@ def parse_info_config(blob: bytes) -> Dict[str, int]:
     flags: Dict[str, int] = {}
     for name, index, mask, shift in INFO_CONFIG_LAYOUT:
         flags[name] = (blob[index] & mask) >> shift
+    for key, index, bit, *_ in VALIDITY_LAYOUT:
+        flags[f"flag_{key}"] = (blob[index] >> bit) & 1
     return flags
 
 

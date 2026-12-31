@@ -29,7 +29,7 @@ Manual:
 
 ## Building and publishing releases
 
-The [Release workflow](https://github.com/Zen3515/homeassistant-kawasaki-rideology-ble/actions/workflows/release.yml) runs only when a push creates a new `v202x.M.P` tag, such as `v2026.12.1`. Branch pushes, tag updates and deletions skip the build. The workflow runs the standalone tests and publishes `kawasaki.zip` and `kawasaki.zip.sha256` on GitHub. HACS reads the version from the packaged manifest, which uses the tag without its leading `v`.
+The [Release workflow](https://github.com/Zen3515/homeassistant-kawasaki-rideology-ble/actions/workflows/release.yml) runs only when a push creates a new `v202x.M.P` tag, such as `v2026.12.1`. Branch pushes, tag updates and deletions skip the build. The workflow runs the standalone tests, checks the ZIP for every declared Home Assistant platform and tests the extracted integration with Home Assistant Core 2026.12.2. After those checks pass, it publishes `kawasaki.zip` and `kawasaki.zip.sha256` on GitHub. HACS reads the version from the packaged manifest, which uses the tag without its leading `v`.
 
 Run `./build.sh` to package your working tree or `./build.sh v2026.12.1` to test and package a local tag. Both write `kawasaki.zip` in the repository root. Tagged builds use Git, Python 3.12+, jq, tar, zip and unzip.
 
@@ -53,32 +53,56 @@ Existing entries keep their model and proxy. To change settings, go to **Setting
 | Auto detect (BLE4 / BLE5) | Checks GATT services after connection. Reads the meter part number on BLE4 or capabilities on BLE5. |
 | Z900 (2020, BLE4) | Experimental. Includes Sport, Road, Rain and Rider presets, power and KTRC. Kawasaki lists no KQS support for this profile. |
 | Z900 (2023, BLE4) | Experimental. The separate E7FD0-0328 profile advertises KTRC only among the riding settings. |
-| Ninja 7 Hybrid / Z7 Hybrid (BLE4) | Experimental. Includes fuel bars, 12 V readings, coolant, hybrid mode, traction battery charge, health, voltage and temperature when reported. |
+| Ninja 7 Hybrid / Z7 Hybrid (BLE4) | Experimental. Includes fuel bars, 12 V, coolant, electric and combined range, walk mode, e-boost, traction battery and inverter readings. The optional stream adds currents, motor RPM, torque, lean angle and acceleration. See [Hybrid sensor coverage](docs/ble4.md#ninja-7-hybrid-and-z7-hybrid). |
+| Ninja e-1 / Z e-1 (BLE4) | Experimental. Identifies each battery slot separately and reads charge, health, temperature, cycle count and cell voltage for reported packs. |
+| Z650 / Ninja 650, Z650S, Versys 650, Eliminator (BLE4) | Experimental. Basic telemetry and service information. Some 650 meters also report KTRC. |
+| Ninja ZX-4R, ZX-6R, 1000SX and 1100SX (BLE4) | Experimental. Basic telemetry and service information. The SX profiles also decode lean readings. |
 
 For **Kawasaki-ZR900S**, use **Auto detect (BLE4 / BLE5)**. The recorded ZR900S session uses BLE5. The Z900 year labels above refer to specific BLE4 meters. For new entries the integration suggests Auto unless it recognizes a Z500 by name. Existing entries keep their selection.
 
-BLE4 profiles send **read requests only**. Leave clock sync off. The integration creates sensors from received data. No Kawasaki account or API values are needed. See [testing and packet examples](docs/ble4.md) for model IDs, sample results and the offline BLE4 decoder.
+BLE4 uses **read requests only by default**. Rideology 2.12 lists 52 meter IDs across these 14 profiles. The integration creates entities as readings arrive. It reads the dashboard units before converting distances and fuel economy. No Kawasaki account or API values are needed. See [testing and packet examples](docs/ble4.md) for exact meter IDs and the offline decoder.
 
-Auto detection on BLE5 caches capabilities across restarts. The ZR900S capture confirms odometer, trips, fuel gauge, voltage and temperature decoding. Its `0x47` reply advertises riding mode, power, KTRC and KQS. Values require a `0x48` settings reply. RPM, speed, gear and lean angle require `0x4A` telemetry. Neither frame appeared in this capture. Tire pressure, suspension and IMU entities appear when observed. The Z500 has recorded startup and telemetry coverage. The new profiles still need complete on-bike testing.
+Auto detection on BLE5 caches capabilities across restarts. The ZR900S capture confirms odometer, trips, fuel gauge, voltage and temperature decoding. Its `0x47` reply advertises riding mode, power, KTRC and KQS. Values require a `0x48` settings reply. RPM, speed, gear and lean angle require `0x4A` telemetry. Neither frame appeared in this capture. Once the bike has supplied usable telemetry, Auto can finish startup even if the general settings, vehicle settings or service reminder read times out. Auto mode also discovers tire pressure, suspension, IMU, ABS, brake, steering damper and cruise control readings when their data blocks arrive. Some diagnostic readings are raw codes. The Z500 has recorded startup and telemetry coverage. If a proxy drops the acknowledgement for the BLE5 extended log request (`0x45`), a usable reading from that log also completes the request. The new profiles still need complete on-bike testing.
 
-**Snapshot refresh while streaming** optionally requests readings every 30 seconds, 1 minute or 5 minutes. It defaults to off. BLE4 refreshes vehicle information, settings and battery snapshots. BLE5 refreshes stale battery snapshots. A separate recovery probe handles silent connections.
+On BLE5 the integration accepts the grouped capability replies seen on the ZR900S. Clock writes still require a direct capability reply. Meter validity flags can suppress individual readings while leaving neighboring values intact. Both protocols expose service dates, distances and notification codes when available. Service reminders are read-only. If the bike withdraws support for a riding setting or service reminder, Home Assistant marks the affected sensors unavailable until the bike reports them again.
+
+### Refresh and connection health
+
+Press **Refresh snapshot** on the device page to read the dashboard once. BLE4 requests vehicle information, settings and battery snapshots. BLE5 requests the vehicle snapshot (`0x41`). The button works with clock sync off. It does not change settings. A refresh can return partial data. If another request is in progress, wait for it to finish before pressing again.
+
+**Snapshot refresh while streaming** optionally requests readings every 30 seconds, 1 minute or 5 minutes. It defaults to off. A missed snapshot clears readings from that block. On BLE4 this includes dashboard units, clock and riding settings. Readings that need unit conversion stay unknown until the dashboard reports its units again. Live values such as RPM and speed expire individually after 20 seconds by default, even while other readings keep arriving.
+
+- **Connection health** shows `waiting` until telemetry arrives, `connected` while receiving readings, `recovering` after a failed probe and `disconnected` when offline. After 20 seconds without usable telemetry the integration requests a snapshot. Two unanswered probes trigger a reconnect. A manual refresh can count as a probe when one is due. Acknowledgements and empty packets do not reset the timer.
+- **Last telemetry** shows when the most recent usable reading arrived. It updates at most every 30 seconds during continuous streaming and catches up when streaming pauses or the bike disconnects. It resets on integration reload.
+- The device page shows the recognized BLE4 meter number or a model number and firmware revision when the bike supplies them through the Bluetooth Device Information Service.
+
+### Sharing diagnostics
+
+On the Kawasaki integration entry or device page, open the menu and select **Download diagnostics**. The Kawasaki section includes frame counts, missing optional replies, connection health and supported sensor names. It omits Bluetooth addresses, VINs, proxy names, meter identifiers, firmware strings, raw frames and sensor values. Review the file before posting it on GitHub. Home Assistant adds system and installed integration information to the download.
 
 The **Clock sync status** diagnostic sensor holds the support flags and service information. If an automation reads these attributes from a telemetry sensor, point it at this diagnostic sensor instead. The integration no longer includes the VIN in entity attributes or frame logs.
 
 ## Clock synchronization
 
-Clock sync is **off by default**. Home Assistant uses its configured local time zone. Check it before enabling clock sync.
+Clock sync is **off by default**. Home Assistant uses its configured local time zone. Check it before enabling clock sync. On both protocols, conflicting replies to a settings read stop the write. Conflicting replies during verification leave the result unverified.
 
 | Clock sync mode | What happens |
 | --- | --- |
 | Off | Reads telemetry without issuing a clock write. |
 | Manual (supported bikes) | Adds a **Sync clock** button. The live capability must permit a clock update. |
 | On connection (supported bikes) | Checks the clock after startup and syncs if needed. The button remains available. |
+| Experimental BLE4 clock test (manual only) | Adds **Test BLE4 clock sync** for a live, recognized Z900 or Ninja 7 / Z7 Hybrid meter. No automatic writes. |
 | Experimental Z500 test (manual only) | Adds a **Test clock sync** button for the Z500 profile. No automatic clock writes. |
 
-Rideology 2.12.0 checks the top two bits of byte 7 of the bike’s general settings capability response (`0x1A`). Only mode 0 enables its clock write. The captured Z500 reports mode 3 and returns blank settings. This explains why the app skips synchronization. Whether the meter firmware accepts a write is unknown.
+On BLE5, Rideology 2.12.0 checks the top two bits of byte 7 of the bike’s general settings capability response (`0x1A`). Only mode 0 enables its clock write. The captured Z500 reports mode 3 and returns blank settings. This explains why the app skips synchronization. Whether the meter firmware accepts a write is unknown.
 
-The clock and shift lamp share the same `0x1B` settings packet. The integration reads the current settings, preserves byte 8, sends at most one clock write and requests a separate readback. It skips the write if the clock is already current. A transport acknowledgment alone cannot establish success.
+The clock and shift lamp share the same `0x1B` settings packet. Normal BLE5 sync requires a direct mode 0 response advertising all six date and time fields and a complete, valid clock reading. The integration ignores exact duplicates of the preceding settings packet and skips the write if the clock is already current. A reply with extra fields or unexpected bits in the clock values cannot authorize a write. Otherwise it preserves the shift-lamp byte, sends at most one clock write and requests a separate readback. Verification requires a separate read reply with a fresh sequence number and a complete date and time within five seconds of Home Assistant's local time. A repeated write reply alone leaves the status `unverified`.
+
+### Experimental BLE4 clock test
+
+Only try this if you accept an unverified settings write. First record the dashboard time, units, shift lamp and logging settings. Park in neutral with the ignition on, engine and motor stopped, and throttle closed. Confirm the correct meter ID in **Clock sync status**. Select **Experimental BLE4 clock test (manual only)** in **Reconfigure** and press **Test BLE4 clock sync** once.
+
+The test requires live identification and stationary stream data less than two seconds old. It reads the current settings, rechecks motion, changes the time and date in a copy and checks a separate readback. It preserves both logging rates where present. Check the dashboard and other settings afterward. See [BLE4 clock packets](docs/ble4.md#clock-and-logging-settings) for details.
 
 ### Experimental Z500 test
 
@@ -86,10 +110,12 @@ This is an unverified vehicle settings write. The captured meter returns `FF` in
 
 1. Note the dashboard time and shift-lamp settings. Park in neutral with ignition on and the engine off.
 2. Reconfigure the **Z500 (ER500F)** profile and select **Experimental Z500 test (manual only)**.
-3. Wait for fresh zero RPM, zero speed and neutral gear. Press **Test clock sync** once.
+3. Close the throttle and wait for fresh zero RPM, zero speed and neutral gear. The test checks the unrounded readings. An incomplete motion update blocks the write until a valid stationary sample arrives. Press **Test clock sync** once.
 4. Check the dashboard time and shift-lamp settings directly. Check the **Clock sync status** sensor before considering another attempt.
 
-The override requires a live ER500F identifier and the observed blank capability and settings layout. It checks stationary telemetry again after reading settings. It never runs on reconnect or from cached permissions.
+The override requires a complete, direct ER500F identity reply and the observed blank capability and settings layout. A partial identifier cannot enable the test. It checks stationary telemetry again after reading settings. It never runs on reconnect or from cached permissions.
+
+### Clock sync status
 
 | Status | Meaning |
 | --- | --- |
@@ -99,6 +125,7 @@ The override requires a live ER500F identifier and the observed blank capability
 | `unknown_shift_lamp` / `unexpected_settings` / `read_failed` / `read_timeout` | The pre-write check failed. No clock write was sent. |
 | `rejected` | The bike returned a negative settings result. |
 | `unverified` | The integration could not confirm the change. Check the dashboard, especially if the meter returns blank settings. |
+| `check_settings` | The BLE4 readback changed outside the clock fields. Check dashboard units, shift lamp and logging settings. |
 | `check_shift_lamp` | The returned shift-lamp byte changed. Check the dashboard settings. |
 
 ## Bluetooth Proxy Integration
@@ -259,7 +286,7 @@ Keep raw logging off during normal use. For `0x40`, `0x1A`, `0x1D` and `0x47`, s
 
 ### Tests
 
-Run `python3 -m unittest discover -s tests` from the repository root. The BLE tests simulate notifications without connecting to a motorcycle. The coordinator and entity tests additionally require Home Assistant Core and its Bluetooth dependencies and skip when Core is absent.
+Run `python3 -m unittest discover -s tests` from the repository root. The BLE tests simulate notifications without connecting to a motorcycle. The coordinator and entity tests skip when Home Assistant Core is absent. To run the full suite, use Python 3.14 in a clean environment with the dependencies pinned in the [release workflow](.github/workflows/release.yml) and run the same command.
 
 ## Disclaimer
 

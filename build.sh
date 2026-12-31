@@ -41,5 +41,19 @@ fi
     | LC_ALL=C sort | TZ=UTC zip -Xq "$tmp/kawasaki.zip" -@
 )
 unzip -tq "$tmp/kawasaki.zip"
+# Check the actual archive without importing Home Assistant. Older tags may
+# declare a different set of platforms.
+python3 -B - "$tmp/kawasaki.zip" <<'PY'
+import re
+import sys
+from zipfile import ZipFile
+
+with ZipFile(sys.argv[1]) as archive:
+    platforms = set(re.findall(r"\bPlatform\.([A-Z_]+)\b", archive.read("__init__.py").decode()))
+    files = {item.filename for item in archive.infolist() if item.file_size}
+    missing = {f"{name.lower()}.py" for name in platforms} - files
+    if missing:
+        sys.exit("Missing Home Assistant platforms in kawasaki.zip: " + ", ".join(sorted(missing)))
+PY
 mv "$tmp/kawasaki.zip" kawasaki.zip
 echo "Built kawasaki.zip"

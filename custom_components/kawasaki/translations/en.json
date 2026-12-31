@@ -24,7 +24,7 @@
           "clock_sync": "Clock sync",
           "battery_refresh_interval": "Snapshot refresh while streaming"
         },
-        "description": "Auto detect checks the BLE service and reads the BLE4 meter ID or BLE5 capabilities. BLE4 support is experimental and read-only. Leave clock sync off for BLE4. Clock sync uses Home Assistant local time. The experimental Z500 button sends one unverified settings write per press while parked with the engine off. Check the dashboard and shift lamp afterward. Leave clock sync off to avoid settings writes."
+        "description": "Auto detect reads the BLE4 meter ID or BLE5 capabilities. Clock sync uses Home Assistant local time. Leave it off to avoid settings writes. The experimental Z500 and BLE4 buttons each send at most one unverified write per press. Park in neutral with the engine off. Check the dashboard, shift lamp and logging settings afterward."
       },
       "reconfigure": {
         "data": {
@@ -33,12 +33,13 @@
           "clock_sync": "Clock sync",
           "battery_refresh_interval": "Snapshot refresh while streaming"
         },
-        "description": "Auto detect checks the BLE service and reads the BLE4 meter ID or BLE5 capabilities. BLE4 support is experimental and read-only. Leave clock sync off for BLE4. Clock sync uses Home Assistant local time. The experimental Z500 button sends one unverified settings write per press while parked with the engine off. Check the dashboard and shift lamp afterward. Leave clock sync off to avoid settings writes."
+        "description": "Auto detect reads the BLE4 meter ID or BLE5 capabilities. Clock sync uses Home Assistant local time. Leave it off to avoid settings writes. The experimental Z500 and BLE4 buttons each send at most one unverified write per press. Park in neutral with the engine off. Check the dashboard, shift lamp and logging settings afterward."
       }
     },
     "error": {
       "test_requires_z500": "Select the Z500 (ER500F) profile to enable the experimental test.",
-      "ble4_clock_unsupported": "Choose Off for clock sync. BLE4 only supports telemetry reads."
+      "ble4_clock_unsupported": "Use Off for BLE4 or select the experimental BLE4 test on an eligible meter.",
+      "ble4_test_requires_meter": "Select Auto, Z900 BLE4 or Ninja 7 Hybrid / Z7 Hybrid to enable the BLE4 test."
     }
   }
 }

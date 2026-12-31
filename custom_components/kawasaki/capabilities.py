@@ -16,8 +16,33 @@ HIGH_RATE_FIELDS = (
 )
 
 SETTING_FIELDS = frozenset({"riding_mode", "power_mode", "ktrc", "kqs"})
+SERVICE_KEYS = ("kawasaki_service", "oil_change", "rider_setting")
+SERVICE_FIELDS = frozenset(
+    f"{name}_{kind}" for name in SERVICE_KEYS for kind in ("date", "distance", "notify")
+)
+BRAKE_FIELDS = frozenset(
+    {
+        "abs_system_error",
+        "abs_front_status",
+        "abs_rear_status",
+        "abs_indicator",
+        "front_brake_pressure",
+        "front_brake_master",
+        "rear_brake_master",
+        "rear_brake_caliper",
+        "cruise_operation",
+        "cruise_mode",
+        "cruise_set_speed",
+        "steering_damping",
+        "steering_damper_status",
+        "steering_damper_calibration",
+        "steering_damper_ecu",
+    }
+)
 OPTIONAL_FIELDS = (
-    frozenset(HIGH_RATE_FIELDS)
+    BRAKE_FIELDS
+    | SERVICE_FIELDS
+    | frozenset(HIGH_RATE_FIELDS)
     | SETTING_FIELDS
     | {
         "air_pressure_drop_fr",
@@ -66,6 +91,22 @@ INFO_CONFIG_LAYOUT: tuple[tuple[str, int, int, int], ...] = (
     ("fuel_consumption", 29, 0x0C, 2),
     ("total_time", 29, 0x03, 0),
     ("instant_fuel_consumption", 31, 0x0C, 2),
+    ("fuel_notification", 31, 0x03, 0),
+    ("max_lean_left", 32, 0xC0, 6),
+    ("max_lean_right", 32, 0x30, 4),
+)
+
+# Zero advertises a validity bit. These are separate from the signal capabilities.
+VALIDITY_LAYOUT = (
+    ("odometer", 33, 7, 27, 6),
+    ("meter_battery12V", 33, 6, 27, 5),
+    ("average_fuel_mileage", 33, 5, 27, 4),
+    ("instant_fuel_consumption", 33, 4, 27, 4),
+    ("tripA", 33, 3, 37, 7),
+    ("tripB", 33, 2, 37, 6),
+    ("average_speed", 33, 1, 37, 5),
+    ("range", 34, 6, 47, 7),
+    ("total_time", 34, 5, 47, 6),
 )
 
 TUNING_CONFIG_LAYOUT: tuple[tuple[str, int, int, int], ...] = (
@@ -105,6 +146,22 @@ COMMON_SERVICE_CONFIG_LAYOUT: tuple[tuple[str, int, int, int], ...] = (
     ("oil_change_year", 11, 0x03, 0),
     ("oil_change_distance", 12, 0x30, 4),
 )
+
+
+def valid_capability_source(p: bytes) -> bool:
+    """Match direct replies or the nested blocks observed in the ZR900S log."""
+    if len(p) < 5:
+        return False
+    if p[3] == p[0]:
+        return True
+    # Group responses carry the initiating command and transaction byte.
+    block = {
+        (0x42, 0x1A): b"\x05\x42",
+        (0x42, 0x1D): b"\x05\x41",
+        (0x42, 0x40): b"\x05\x11",
+        (0x08, 0x40): b"\x05\x11",
+    }.get((p[3], p[0]))
+    return block is not None and p[5:7] == block
 
 
 def derive_ble5_telemetry_settings(
@@ -192,6 +249,8 @@ def derive_ble5_telemetry_settings(
         "low_battery_voltage_rr": False,
     }
 
+    for key in ("fuel_notification", "max_lean_left", "max_lean_right"):
+        supported[key] = info_flags.get(key) == 0
     supported.update(dict.fromkeys(HIGH_RATE_FIELDS, False))
     return settings, supported
 

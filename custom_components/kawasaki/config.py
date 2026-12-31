@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from importlib import resources
 from typing import Any
 
 from homeassistant.core import HomeAssistant
 
 from .ble4 import MODEL_PROFILES
-from .capabilities import OPTIONAL_FIELDS, derive_ble5_telemetry_settings
+from .capabilities import (
+    COMMON_SERVICE_CONFIG_LAYOUT,
+    INFO_CONFIG_LAYOUT,
+    OPTIONAL_FIELDS,
+    TUNING_CONFIG_LAYOUT,
+    VALIDITY_LAYOUT,
+    derive_ble5_telemetry_settings,
+)
 from .const import MODEL_AUTO, MODEL_CONFIGS
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,23 +56,45 @@ def load_model_config(model: str) -> dict[str, Any]:
     return {**data, **telemetry}
 
 
-def restore_capabilities(config: dict, cached: dict) -> None:
-    """Restore entities for an offline auto-detected bike. Never authorize writes from cache."""
-    flags = cached.get("info_config_flags")
-    if not config.get("auto_detect") or not flags:
+# Validate persisted values against the same bit widths as live packets.
+_FLAG_LIMITS = {
+    group: {key: mask >> shift for key, _, mask, shift in layout}
+    for group, layout in (
+        ("info_config_flags", INFO_CONFIG_LAYOUT),
+        ("common_service_config_flags", COMMON_SERVICE_CONFIG_LAYOUT),
+        ("tuning_config_flags", TUNING_CONFIG_LAYOUT),
+    )
+}
+_FLAG_LIMITS["info_config_flags"].update(
+    {f"flag_{key}": 1 for key, *_ in VALIDITY_LAYOUT}
+)
+
+
+def restore_capabilities(config: dict, cached: object) -> None:
+    """Restore known readings from a partial cache, never clock authorization."""
+    if not config.get("auto_detect") or not isinstance(cached, Mapping):
         return
-    settings, supported = derive_ble5_telemetry_settings(flags)
-    for key in cached.get("optional_fields", []):
-        if key in OPTIONAL_FIELDS:
-            supported[key] = True
-    config.update(settings, supported_fields=supported)
-    for key in (
-        "info_config_flags",
-        "common_service_config_flags",
-        "tuning_config_flags",
-    ):
-        if key in cached:
-            config[key] = cached[key]
+    groups = {}
+    for group, limits in _FLAG_LIMITS.items():
+        raw = cached.get(group)
+        if not isinstance(raw, Mapping):
+            continue
+        flags = {
+            key: value
+            for key, maximum in limits.items()
+            if type(value := raw.get(key)) is int and 0 <= value <= maximum
+        }
+        if flags:
+            groups[group] = flags
+    if "info_config_flags" not in groups:
+        return
+    settings, supported = derive_ble5_telemetry_settings(groups["info_config_flags"])
+    optional = cached.get("optional_fields")
+    if isinstance(optional, (list, tuple)):
+        for key in optional:
+            if isinstance(key, str) and key in OPTIONAL_FIELDS:
+                supported[key] = True
+    config.update(settings, **groups, supported_fields=supported)
 
 
 async def async_load_model_config(hass: HomeAssistant, model: str) -> dict[str, Any]:

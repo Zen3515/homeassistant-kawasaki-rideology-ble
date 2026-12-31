@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import platform
+import re
 import time
 from collections.abc import Awaitable, Callable
 
@@ -14,14 +15,16 @@ from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import establish_connection
 
-from .ble4 import MODEL_PROFILES, PROFILES, Ble4Session
+from .ble4 import CLOCK_BLE4_TEST, MODEL_PROFILES, PROFILES, Ble4Session
 from .capabilities import (
     COMMON_SERVICE_CONFIG_LAYOUT as _COMMON_SERVICE_CONFIG_FIELD_LAYOUT,
 )
 from .capabilities import (
     HIGH_RATE_FIELDS,
     OPTIONAL_FIELDS,
+    VALIDITY_LAYOUT,
     derive_ble5_telemetry_settings,
+    valid_capability_source,
 )
 from .capabilities import (
     INFO_CONFIG_LAYOUT as _INFO_CONFIG_FIELD_LAYOUT,
@@ -113,17 +116,6 @@ def _frame_name(frame_id: int | None) -> str:
     if not isinstance(frame_id, int):
         return "unknown"
     return _FRAME_NAME_BY_ID.get(frame_id, f"unknown_0x{frame_id:02X}")
-
-
-def _ack_result_text(result_code: int | None) -> str:
-    """Map ACK result byte to a readable status."""
-    if result_code is None:
-        return "unknown"
-    if result_code == 0x00:
-        return "accepted"
-    if result_code == 0x01:
-        return "rejected_or_unsupported"
-    return f"error_0x{result_code:02X}"
 
 
 def _parse_frame_id_list(entries: object) -> list[int]:
@@ -252,19 +244,26 @@ class KawiBle5Client:
             1.0, float(self.config.get("connect_timeout_s", 12.0))
         )
         self._client: BleakClient | None = None
+        self._stopping = False
+        self.gatt_timeout_s = self.connect_timeout_s
         self._services_cache = None
         self._control_target: BleakGATTCharacteristic | str = CONTROL_UUID
         self._notify_targets: list[BleakGATTCharacteristic | str] = list(NOTIFY_UUIDS)
         self._notify_handle_to_uuid: dict[int, str] = {}
-        self._response: tuple[Callable[[bytes], bool], asyncio.Future[bytes]] | None = (
-            None
-        )
+        self._response: (
+            tuple[Callable[[bytes], bool], asyncio.Future[bytes | None]] | None
+        ) = None
+        self.stationary_mid = False
         self.last_riding_log: dict | None = None
         self.last_riding_log_ext: dict | None = None
         self.last_riding_log_high: dict | None = None
         self.is_er500 = False
         self.blank_general_capability = False
         self.last_general: dict | None = None
+        self._last_general_packet: bytes | None = None
+        self._settings_conflict = False
+        self._grouped_capabilities: set[int] = set()
+        self.optional_timeouts: set[int] = set()
         self.last_general_setting_capability: dict | None = None
         self.last_service_indicator: dict | None = None
         self.last_info_config_flags: dict[str, int] | None = None
@@ -301,7 +300,7 @@ class KawiBle5Client:
     @property
     def connected(self) -> bool:
         """Return True if the client is connected."""
-        if self._client is None:
+        if self._stopping or self._client is None:
             return False
         return bool(self._client.is_connected)
 
@@ -433,7 +432,7 @@ class KawiBle5Client:
             )
 
     async def _async_pair_for_startup(self, reason: str) -> bool:
-        """Perform a startup pair step with stage logs."""
+        """Return whether pairing or reconnecting requires fresh subscriptions."""
         started = time.monotonic()
         _LOGGER.debug(
             "Startup stage pair begin for %s: reason=%s",
@@ -450,13 +449,15 @@ class KawiBle5Client:
             )
             return False
 
-        if not self.connected:
+        reconnected = not self.connected
+        if reconnected:
             _LOGGER.debug("Reconnecting before pair for %s", self.address)
             await self._client.connect()
 
         pair_invoked = await self.async_pair()
 
         if not self.connected:
+            reconnected = True
             _LOGGER.debug("Reconnecting after pair for %s", self.address)
             await self._client.connect()
 
@@ -468,7 +469,7 @@ class KawiBle5Client:
             pair_invoked=pair_invoked,
             connected=self.connected,
         )
-        return pair_invoked
+        return pair_invoked or reconnected
 
     def _log_target_resolution(self, reason: str) -> None:
         """Emit a compact summary of resolved control/notify targets."""
@@ -528,35 +529,40 @@ class KawiBle5Client:
                     allow_pair_fallback=allow_pair_fallback,
                     error=repr(exc),
                 )
-                if (
+                retry_pair = (
                     allow_pair_fallback
                     and self.pair_before_startup
                     and self._is_authorization_error(exc)
-                ):
+                )
+                optional_stream = bool(self.ble4 and started_targets and self.connected)
+                reason = f"deferred notify failure target={target_id}"
+                if retry_pair:
                     _LOGGER.debug(
-                        "Startup notify failure looks authorization-related for %s; "
-                        "attempting deferred pair fallback",
+                        "Attempting deferred pairing for %s after authorization failure",
                         self._client_label(),
                     )
+                if optional_stream:
+                    # Keep the primary subscription until we know pairing worked.
+                    # A backend without explicit pairing may still read snapshots.
+                    if not retry_pair or not await self._async_pair_for_startup(reason):
+                        _LOGGER.warning(
+                            "BLE4 live stream unavailable, keeping the primary readings: %s",
+                            exc,
+                        )
+                        self._notify_targets = started_targets
+                        return
+                if retry_pair:
                     for started_target in started_targets:
                         with contextlib.suppress(Exception):
                             await self._client.stop_notify(started_target)
-                    await self._async_pair_for_startup(
-                        reason=f"deferred notify failure target={target_id}"
-                    )
+                    if not optional_stream:
+                        await self._async_pair_for_startup(reason)
                     await self._async_refresh_startup_services(
                         reason="deferred startup pair"
                     )
                     self._resolve_gatt_targets()
                     self._log_target_resolution(reason="deferred startup pair")
                     await self._async_start_notifications(allow_pair_fallback=False)
-                    return
-                if self.ble4 and started_targets and self.connected:
-                    _LOGGER.warning(
-                        "BLE4 live stream unavailable, keeping the primary readings: %s",
-                        exc,
-                    )
-                    self._notify_targets = started_targets
                     return
                 raise
             else:
@@ -575,6 +581,9 @@ class KawiBle5Client:
             _LOGGER.debug("Skipping start because client is already connected")
             return
 
+        if self._stopping and self._client is not None:
+            raise RuntimeError("Disconnect in progress")
+        self._stopping = False
         target = self.ble_device or self.address
         if not target:
             raise RuntimeError("Device not found. Provide address or ble_device.")
@@ -805,14 +814,34 @@ class KawiBle5Client:
 
     async def async_stop(self) -> None:
         """Stop notifications and disconnect."""
+        if self._stopping:
+            return
+        # The proxy can still report is_connected until unsubscribe completes.
+        # Revoke access before the first await, including for manual requests.
+        self._stopping = True
+        if self.ble4:
+            self.ble4.cancel_pending()
         if self._response is not None:
             _, waiter = self._response
             if not waiter.done():
-                waiter.set_exception(BleakError("Disconnected"))
+                # The transport itself can still fail before the waiter is awaited.
+                waiter.set_result(None)
         if not self._client:
             _LOGGER.debug("Skipping stop because client is not connected")
             return
         _LOGGER.debug("Stopping BLE client for %s", self.address or self.ble_device)
+        # Share a deadline across all optional cleanup. A stalled proxy must
+        # not delay disconnect by a full timeout for every characteristic.
+        try:
+            async with asyncio.timeout(self.gatt_timeout_s):
+                await self._async_stop_notifications()
+        except TimeoutError:
+            _LOGGER.debug("Notification cleanup timed out, disconnecting")
+        finally:
+            await self._async_disconnect()
+
+    async def _async_stop_notifications(self) -> None:
+        """Stop subscriptions before disconnecting, where the backend permits."""
         if self.force_rebond_on_disconnect:
             _LOGGER.debug(
                 "Force rebond on disconnect enabled; unpairing %s before disconnect",
@@ -827,8 +856,12 @@ class KawiBle5Client:
             with contextlib.suppress(Exception):
                 _LOGGER.debug("Stopping notify on %s", target_id)
                 await self._client.stop_notify(target)
+
+    async def _async_disconnect(self) -> None:
+        """Release the connection even if notification cleanup was cancelled."""
         try:
-            await self._client.disconnect()
+            async with asyncio.timeout(self.gatt_timeout_s):
+                await self._client.disconnect()
         finally:
             _LOGGER.debug(
                 "Disconnected BLE client for %s", self.address or self.ble_device
@@ -843,8 +876,12 @@ class KawiBle5Client:
         """Send a raw frame to the control characteristic."""
         if not self._client or not self.connected:
             raise RuntimeError("Not connected")
-        if self.ble4 and not self.ble4.allows(data):
-            raise ValueError("Unsupported BLE4 request")
+        if self.ble4:
+            clock_write = not self.ble4.allows(data)
+            if clock_write and not self.ble4.consume_clock_write(data):
+                raise ValueError("Unsupported BLE4 request")
+        else:
+            clock_write = data[5:8] == b"\x05\x4a\x01"
         _LOGGER.debug(
             "Sending frame id=0x%02X len=%s",
             data[0],
@@ -855,22 +892,36 @@ class KawiBle5Client:
         response = self.control_write_with_response
         if self.debug:
             _LOGGER.debug("Control write response=%s", response)
+        backend = self._client
+
+        async def write() -> None:
+            # Reply deadlines begin after the proxy accepts the write. Bound
+            # the transport separately so an unresponsive proxy cannot hang it.
+            async with asyncio.timeout(self.gatt_timeout_s):
+                await backend.write_gatt_char(
+                    self._control_target, data, response=response
+                )
+
         try:
-            await self._client.write_gatt_char(
-                self._control_target, data, response=response
-            )
+            await write()
         except BleakError as exc:
+            # Pairing may take minutes. Never replay a clock write with stale
+            # permissions, settings or motion data after an authorization error.
             if (
                 "Insufficient authorization" in str(exc)
-                and data[5:8] != b"\x05\x4a\x01"
+                and not clock_write
+                and self.connected
             ):
                 _LOGGER.debug(
                     "Write rejected (authorization). Attempting pair then retry."
                 )
-                await self.async_pair()
-                await self._client.write_gatt_char(
-                    self._control_target, data, response=response
-                )
+                if (
+                    not await self.async_pair()
+                    or self._client is not backend
+                    or not self.connected
+                ):
+                    raise
+                await write()
             else:
                 raise
 
@@ -897,6 +948,8 @@ class KawiBle5Client:
                     PROFILES[service_uuid],
                     self._ble4_model,
                     timeout=self.config.get("ble4_timeout_s", 1.0),
+                    clock_test=self.config.get("clock_sync") == CLOCK_BLE4_TEST,
+                    on_frame=self.on_frame,
                 )
                 self._control_target, self._notify_targets = self.ble4.resolve(
                     services_by_uuid[service_uuid]
@@ -1038,11 +1091,11 @@ class KawiBle5Client:
 
         try:
             unpaired = await self._client.unpair()  # type: ignore[func-returns-value]
-        except (BleakError, OSError, TimeoutError) as exc:  # pragma: no cover
+        except (BleakError, OSError, TimeoutError, NotImplementedError) as exc:
             _LOGGER.debug("Unpair attempt failed: %s", exc)
         else:
             _LOGGER.debug("Unpair result for %s: %s", self.address, unpaired)
-            return True
+            return unpaired is not False
         return False
 
     async def async_pair(self) -> bool:
@@ -1053,25 +1106,76 @@ class KawiBle5Client:
             )
             return False
         try:
-            paired = await self._client.pair()  # type: ignore[func-returns-value]
+            async with asyncio.timeout(90):
+                paired = await self._client.pair()  # type: ignore[func-returns-value]
             _LOGGER.debug("Pair result for %s: %s", self.address, paired)
-            return True
+            return paired is not False
         except (
             BleakError,
             OSError,
             TimeoutError,
+            NotImplementedError,
         ) as exc:  # pragma: no cover - backend specific
             _LOGGER.debug("Pair attempt failed: %s", exc)
             return False
 
-    async def async_request_mc_info(self) -> None:
+    async def async_device_info(self) -> dict[str, str]:
+        """Read optional Device Information Service fields without requesting pairing."""
+        info = {}
+        if self.ble4 and self.ble4.meter_id:
+            info["model_id"] = self.ble4.meter_id
+        for service in getattr(self._services_cache, "services", {}).values():
+            if str(service.uuid).lower() != "0000180a-0000-1000-8000-00805f9b34fb":
+                continue
+            for key, number in (("sw_version", "2a26"), ("model_id", "2a24")):
+                if key in info:
+                    continue
+                try:
+                    char = service.get_characteristic(
+                        f"0000{number}-0000-1000-8000-00805f9b34fb"
+                    )
+                    if not char or "read" not in char.properties:
+                        continue
+                    async with asyncio.timeout(1):
+                        raw = await self._client.read_gatt_char(char)
+                    value = raw.decode("utf-8").strip("\x00 ")
+                except (BleakError, OSError, RuntimeError, ValueError):
+                    _LOGGER.debug("Optional device information %s unavailable", number)
+                    continue
+                if not value or not value.isprintable() or len(value) > 64:
+                    continue
+                # Do not publish a VIN or Bluetooth address as a model or revision.
+                if re.fullmatch(
+                    r"[A-Za-z0-9]{17}|(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}", value
+                ):
+                    continue
+                info[key] = value
+        return info
+
+    async def async_request_mc_info(self) -> bool | None:
         """Request MC info (0x41)."""
         if self.ble4:
-            await self.ble4.refresh(self.async_send)
-            return
+            return await self.ble4.refresh(self.async_send)
         # App sends a short 0x41 command (3 bytes total in decompiled code).
         _LOGGER.debug("Requesting MC info")
         await self.async_send(_build_simple_frame(FRAME_MC_INFO))
+
+    async def async_refresh_snapshot(self) -> bool:
+        """Wait for usable snapshot data. An ACK alone cannot complete a refresh."""
+        if self.ble4:
+            return bool(await self.async_request_mc_info())
+        await self._exchange(
+            self.async_request_mc_info,
+            lambda p: (
+                p[0] == FRAME_MC_INFO
+                and len(p) >= 15
+                and p.count(0xFF, 5) != len(p) - 5
+                and _has_readings(
+                    parse_mc_info(p, self.config, self.last_info_config_flags)
+                )
+            ),
+        )
+        return True
 
     async def async_request_model_info(self) -> None:
         """Request model information (0x03)."""
@@ -1224,14 +1328,56 @@ class KawiBle5Client:
 
     async def _async_startup_step(self, frame_id: int) -> None:
         """Retry missing responses separately from incomplete capability groups."""
-        matcher, expected = _startup_response_matcher(frame_id)
+        matcher, expected = _startup_response_matcher(
+            frame_id, self.config, self.last_info_config_flags
+        )
+        # Prefer a direct read even when discovery already supplied the block.
         timeouts = incomplete = 0
         while True:
             try:
+                # A ZR900S may only announce these blocks in response to EMC.
+                # Use one existing retry for the grouped read, never for a write.
+                grouped_retry = (
+                    timeouts == 1
+                    and self.config.get("auto_detect")
+                    and frame_id
+                    in (
+                        FRAME_GENERAL_SETTING_CAPABILITY,
+                        FRAME_COMMON_SERVICE,
+                        FRAME_MC_INFO_CONFIG,
+                    )
+                )
+                request = FRAME_EMC_INFO if grouped_retry else frame_id
                 packet = await self._exchange(
-                    lambda: self._send_startup_frame(frame_id), matcher
+                    lambda: self._send_startup_frame(request), matcher
                 )
             except TimeoutError:
+                if frame_id in self._grouped_capabilities and not incomplete:
+                    return
+                if (
+                    self.config.get("auto_detect")
+                    and frame_id
+                    in (
+                        FRAME_GENERAL_SETTINGS,
+                        FRAME_VEHICLE_SETTINGS,
+                        FRAME_SERVICE_INDICATOR,
+                    )
+                    and any(
+                        _has_readings(block)
+                        for block in (
+                            self.last_mc_info,
+                            self.last_riding_log_ext,
+                            self.last_riding_log,
+                            self.last_riding_log_high,
+                        )
+                    )
+                ):
+                    self.optional_timeouts.add(frame_id)
+                    _LOGGER.debug(
+                        "Continuing with telemetry after optional 0x%02X timed out",
+                        frame_id,
+                    )
+                    return
                 if timeouts >= self.startup_retries:
                     raise TimeoutError(f"No {expected} for 0x{frame_id:02X}") from None
                 timeouts += 1
@@ -1263,17 +1409,57 @@ class KawiBle5Client:
         try:
             await send()
             async with asyncio.timeout(self.startup_wait_timeout_s):
-                return await waiter
+                result = await waiter
+            if result is None or self._stopping:
+                raise BleakError("Disconnected")
+            return result
         finally:
             self._response = None
             waiter.cancel()
 
-    async def async_general_exchange(self, request: bytes) -> bytes:
-        """Only a full settings notification can confirm a read or clock write."""
-        return await self._exchange(
+    async def async_confirm_clock_capability(self) -> bool:
+        """A grouped announcement can prompt a read, but cannot authorize a write."""
+        if FRAME_GENERAL_SETTING_CAPABILITY not in self._grouped_capabilities:
+            return True
+        try:
+            await self._exchange(
+                self.async_request_general_setting_capability,
+                lambda p: (
+                    len(p) >= 15
+                    and p[0] == p[3] == FRAME_GENERAL_SETTING_CAPABILITY
+                    and _parse_capability(p).get("config_valid") is True
+                ),
+            )
+        except TimeoutError:
+            return False
+        return FRAME_GENERAL_SETTING_CAPABILITY not in self._grouped_capabilities
+
+    async def async_general_exchange(
+        self, request: bytes, *, previous_sequences: tuple[int, ...] = ()
+    ) -> bytes:
+        """Wait for this settings operation, ignoring delayed replies from prior steps."""
+        # Startup and manual reads share the same command and transaction byte.
+        # Ignore an exact duplicate, allowing the 8-bit sequence to wrap when
+        # the contents have changed since the previous settings read.
+        previous = self._last_general_packet
+        self._settings_conflict = False
+        reply = await self._exchange(
             lambda: self.async_send(request),
-            lambda p: p[0] == FRAME_GENERAL_SETTINGS and len(p) >= 15,
+            lambda p: (
+                len(p) >= 15
+                and p[0] == p[3] == FRAME_GENERAL_SETTINGS
+                and p[4] == request[2]
+                and p != previous
+                and p[2] not in previous_sequences
+                and p[5:7] in (request[5:7], b"\xff\xff")
+            ),
         )
+
+        # Notifications can arrive in a burst while the GATT write is pending.
+        # Never copy an obsolete shift-lamp setting into a clock write.
+        if self._settings_conflict or reply != self._last_general_packet:
+            raise BleakError("Conflicting clock settings replies")
+        return reply
 
     def _should_wait_for_startup_frame(self, frame_id: int) -> bool:
         """Return whether startup should block waiting for this frame response."""
@@ -1310,19 +1496,40 @@ class KawiBle5Client:
         self, sender: BleakGATTCharacteristic | int, data: bytearray
     ) -> None:
         """Handle notify frames emitted by the BLE characteristics."""
+        if self._stopping:
+            return
         if self.ble4:
             source = (
                 self._notify_handle_to_uuid.get(sender, "")
                 if isinstance(sender, int)
                 else str(sender.uuid).lower()
             )
-            payload = bytes(data)
-            fields = self.ble4.receive(source, payload)
-            if fields and self.on_frame:
-                self.on_frame(payload[0], fields, payload)
+            self.ble4.receive(source, bytes(data))
             return
+        # Invalidate write prerequisites before parsing. Even a malformed
+        # replacement must not leave a previous permission or parked sample live.
+        if data and data[0] == FRAME_RIDING_LOG_MID:
+            self.stationary_mid = False
+        if data and data[0] == FRAME_GENERAL_SETTING_CAPABILITY:
+            self.last_general_setting_capability = None
+            self.blank_general_capability = False
+        if data and data[0] == FRAME_MODEL_INFO:
+            self.is_er500 = False
+        if (
+            data
+            and data[0] == FRAME_GENERAL_SETTINGS
+            and self._response is not None
+            and self._response[1].done()
+            and data != self._last_general_packet
+        ):
+            # The matched read is still awaiting the GATT write completion.
+            # Even a truncated second reply makes the shift-lamp value uncertain.
+            self._settings_conflict = True
         if len(data) < 3 or len(data) != data[1] + 3:
             _LOGGER.debug("Ignoring malformed BLE5 notification, length=%d", len(data))
+            if data and data[0] == FRAME_GENERAL_SETTING_CAPABILITY and self.on_frame:
+                # The old permission was revoked above. Also clear its HA display.
+                self.on_frame(FRAME_GENERAL_SETTING_CAPABILITY, None, b"")
             return
         payload = bytes(data)
         frame_id = payload[0]
@@ -1335,20 +1542,38 @@ class KawiBle5Client:
 
         parsed = self._parse_notification(frame_id, payload)
         if self.on_frame:
-            # Even empty high-rate notifications count for transport liveness.
+            # Count empty notifications for diagnostics, never as telemetry.
             self.on_frame(frame_id, parsed, payload)
 
     def _parse_notification(self, frame_id: int, payload: bytes) -> dict | None:
         """Decode complete frames and keep only validated configuration for this session."""
         if frame_id in CONFIG_FRAMES:
             parsed = _parse_capability(payload)
-            if not parsed.get("config_valid") or payload[3] != frame_id:
+            if not parsed.get("config_valid") or not valid_capability_source(payload):
                 return None
+            if frame_id == FRAME_GENERAL_SETTING_CAPABILITY and (
+                len(payload) not in (15, 25)
+                or (payload[3] == frame_id and payload[4] != 0)
+            ):
+                # Only the known complete blocks and our direct transaction
+                # can authorize a clock write. Grouped data still needs a read.
+                return None
+            if payload[3] == frame_id:
+                self._grouped_capabilities.discard(frame_id)
+            else:
+                self._grouped_capabilities.add(frame_id)
+                parsed["grouped"] = True
             if frame_id == FRAME_GENERAL_SETTING_CAPABILITY:
                 self.last_general_setting_capability = parsed
                 self.blank_general_capability = payload[5:] == b"\xff" * 10
             elif frame_id == FRAME_MC_INFO_CONFIG:
                 flags = {key: int(parsed[key]) for key, *_ in _INFO_CONFIG_FIELD_LAYOUT}
+                flags.update(
+                    {
+                        f"flag_{key}": int(parsed[f"flag_{key}"])
+                        for key, *_ in VALIDITY_LAYOUT
+                    }
+                )
                 self.last_info_config_flags = flags
                 modes, fields = derive_ble5_telemetry_settings(flags)
                 if self._profile_fields and not self.config.get("auto_detect"):
@@ -1374,6 +1599,7 @@ class KawiBle5Client:
         if frame_id == FRAME_GENERAL_SETTINGS:
             if len(payload) < 15:
                 return None
+            self._last_general_packet = payload
             self.last_general = parse_general_settings(
                 payload, self.last_general_setting_capability
             )
@@ -1381,10 +1607,8 @@ class KawiBle5Client:
                 _LOGGER.debug("General settings: %s", self.last_general)
             return self.last_general
         if frame_id == FRAME_MODEL_INFO:
-            model = parse_model_info(payload)
-            vin = model.get("vin")
-            self.is_er500 = isinstance(vin, str) and vin[3:9] == "ER500F"
-            return model
+            self.is_er500 = _is_er500_reply(payload)
+            return parse_model_info(payload)
         if frame_id == FRAME_METER_INDICATION_INIT:
             return parse_meter_indication_init(payload)
         if frame_id == FRAME_PHONE_MODEL:
@@ -1413,6 +1637,14 @@ class KawiBle5Client:
             )
             if not parsed:
                 return None
+            # Display scaling truncates small nonzero wheel speeds and engine RPM.
+            # Only a complete stationary block can authorize the experimental write.
+            self.stationary_mid = (
+                payload[5:7] == b"\x05\x18"
+                and payload[9:13] == bytes(4)
+                and payload[14] == 0
+                and all(parsed.get(k) == 0 for k in ("wheel_kph", "rpm", "gear"))
+            )
             self.last_riding_log = parsed
             return parsed
         if frame_id == FRAME_MC_INFO:
@@ -1445,6 +1677,15 @@ class KawiBle5Client:
         return None
 
 
+def _has_readings(block: dict | None) -> bool:
+    """Exclude protocol metadata and empty blocks from telemetry checks."""
+    return bool(block) and any(
+        value is not None
+        and key not in ("frame", "payload_len", "sequence", "related_command")
+        for key, value in block.items()
+    )
+
+
 def _parse_capability(payload: bytes) -> dict:
     return {
         FRAME_MC_INFO_CONFIG: parse_info_config_flags,
@@ -1454,20 +1695,29 @@ def _parse_capability(payload: bytes) -> dict:
     }[payload[0]](payload)
 
 
-def _startup_response_matcher(command_id: int) -> tuple[Callable[[bytes], bool], str]:
+def _startup_response_matcher(
+    command_id: int, cfg: dict | None = None, info_flags: dict[str, int] | None = None
+) -> tuple[Callable[[bytes], bool], str]:
     """Return a predicate and description for startup response matching."""
 
     def matches(payload: bytes) -> bool:
         if len(payload) < 5 or len(payload) != payload[1] + 3:
             return False
         if command_id in CONFIG_FRAMES:
-            return payload[0] == command_id and payload[3] == command_id
+            return payload[0] == command_id and valid_capability_source(payload)
         if payload[0] == FRAME_ACK:
             return payload[3] == command_id
+        if command_id == FRAME_RIDING_LOG_EXT:
+            # A proxy can lose the ACK while forwarding the requested stream.
+            # Only actual readings from this log may substitute for that ACK.
+            return (
+                payload[0] == command_id
+                and len(payload) >= 21
+                and _has_readings(parse_riding_log_ext(payload, cfg or {}, info_flags))
+            )
         if command_id in {
             FRAME_PHONE_MODEL,
             FRAME_METER_INDICATION_INIT,
-            FRAME_RIDING_LOG_EXT,
             FRAME_EMC_INFO,
         }:
             return False
@@ -1595,7 +1845,7 @@ def _choose_in_range(
 
 def parse_rpm(data: bytes, mode: str) -> int | None:
     """Parse engine RPM from frame data."""
-    if len(data) < 13:
+    if len(data) < 13 or data[11:13] == b"\xff\xff":
         return None
     raw0 = ((data[11] & 0x7F) << 8) | (data[12] & 0xFF)
     scaled_quarter = int((((data[11] & 0xFF) << 8) | (data[12] & 0xFF)) * 0.25)
@@ -1609,7 +1859,7 @@ def parse_rpm(data: bytes, mode: str) -> int | None:
 
 def parse_wheel_speed_kph(data: bytes, mode: str) -> int | None:
     """Parse wheel speed in kph from frame data."""
-    if len(data) < 11:
+    if len(data) < 11 or data[9:11] == b"\xff\xff":
         return None
     raw = ((data[9] & 0xFF) << 8) | (data[10] & 0xFF)
     scaled = int(raw * 0.01220703125)
@@ -1639,7 +1889,7 @@ def _parse_status_fuel_injection(
     data: bytes, mode: str
 ) -> tuple[float | None, float | None, float | None]:
     """Parse fuel injection status and return (value, raw, scaled)."""
-    if len(data) <= 8:
+    if len(data) <= 8 or data[7:9] == b"\xff\xff":
         return None, None, None
     raw = ((data[7] & 0xFF) << 8) | (data[8] & 0xFF)
     raw_val = raw * 1e-4
@@ -1655,7 +1905,12 @@ def _parse_throttle(
     data: bytes, mode: str
 ) -> tuple[float | None, float | None, float | None]:
     """Parse throttle and return (value, rider, mechanical)."""
-    if len(data) <= 14:
+    # Mechanical throttle can legitimately use 255 for a fully open throttle.
+    if (
+        len(data) <= 14
+        or data[7:15] == b"\xff" * 8
+        or (mode == "rider" and data[14] > 128)
+    ):
         return None, None, None
     rider = (data[14] & 0xFF) * 0.78125
     mecha = (data[14] & 0xFF) * 0.3921568627
@@ -1668,7 +1923,7 @@ def _parse_throttle(
 
 def _parse_accel(data: bytes, mode: str) -> float | None:
     """Parse acceleration in g."""
-    if len(data) <= 18:
+    if len(data) <= 18 or data[17:19] == b"\xff\xff":
         return None
     raw = ((data[17] & 0x01) << 8) | (data[18] & 0xFF)
     accel_a = raw * 0.01 - 2.0
@@ -1682,7 +1937,7 @@ def _parse_accel(data: bytes, mode: str) -> float | None:
 
 def _parse_lean(data: bytes, mode: str) -> float | None:
     """Parse lean angle in degrees."""
-    if len(data) <= 20:
+    if len(data) <= 20 or data[19:21] == b"\xff\xff":
         return None
     raw0 = ((data[19] & 0x07) << 8) | (data[20] & 0xFF)
     raw1 = ((data[19] & 0x0F) << 8) | (data[20] & 0xFF)
@@ -1697,8 +1952,8 @@ def _parse_lean(data: bytes, mode: str) -> float | None:
 
 def _parse_wheelie(data: bytes, mode: str) -> tuple[int | None, float | None]:
     """Parse wheelie flag and wheelie angle."""
-    wheelie_flag = (data[21] & 0x03) if len(data) > 21 else None
-    if len(data) <= 23:
+    wheelie_flag = (data[21] & 0x03) if len(data) > 21 and data[21] != 0xFF else None
+    if len(data) <= 23 or data[22:24] == b"\xff\xff":
         return wheelie_flag, None
     raw0 = ((data[22] & 0x07) << 8) | (data[23] & 0xFF)
     raw1 = ((data[22] & 0x0F) << 8) | (data[23] & 0xFF)
@@ -1713,7 +1968,7 @@ def _parse_wheelie(data: bytes, mode: str) -> tuple[int | None, float | None]:
 
 def _parse_tcs_levels(data: bytes) -> tuple[int | None, int | None]:
     """Parse TCS high/low nibble levels."""
-    if len(data) <= 24:
+    if len(data) <= 24 or data[24] == 0xFF:
         return None, None
     return (data[24] & 0xF0) >> 4, data[24] & 0x0F
 
@@ -1722,7 +1977,7 @@ def _parse_torque_pair(
     data: bytes, idx_hi: int, idx_lo: int, mode: str
 ) -> tuple[int | None, int | None, int | None]:
     """Parse torque pair values."""
-    if len(data) <= idx_lo:
+    if len(data) <= idx_lo or data[idx_hi] == data[idx_lo] == 0xFF:
         return None, None, None
     raw0 = ((data[idx_hi] & 0x3F) << 8) | (data[idx_lo] & 0xFF)
     raw1 = ((data[idx_hi] & 0x0F) << 8) | (data[idx_lo] & 0xFF)
@@ -1744,7 +1999,14 @@ def _parse_abs_statuses(
     b35 = _u8(data, 35)
     b36 = _u8(data, 36)
     b37 = _u8(data, 37)
-    if b35 is None or b36 is None or b37 is None or b35 == 0xFF or b36 == 0xFF:
+    if (
+        b35 is None
+        or b36 is None
+        or b37 is None
+        or b35 == 0xFF
+        or b36 == 0xFF
+        or b37 == 0xFF
+    ):
         return None, None, None, None
     abs_cpl_insp_mode = (b37 & 0x10) >> 4
     abs_system_error = (b37 & 0x0C) >> 2
@@ -1787,11 +2049,10 @@ def _parse_abs_target_indicator(
     abs_target = None
     abs_indicator = None
     switching_info = None
-    if b45 != 0xFF and b46 != 0xFF and (b47 & 0x07) != 0:
+    if b45 != 0xFF and b46 != 0xFF and b47 != 0xFF:
         abs_target = (b47 & 0xE0) >> 5
-    if b45 != 0xFF and b46 != 0xFF:
         abs_indicator = b47 & 0x07
-        if b48 is not None:
+        if b48 not in (None, 0xFF):
             switching_info = b48 & 0x01
     return abs_target, abs_indicator, switching_info
 
@@ -1800,7 +2061,7 @@ def parse_riding_log_mid(
     data: bytes, rpm_mode: str, wheel_mode: str, cfg: dict
 ) -> dict:
     """Parse frame 0x4A (Riding Log Mid)."""
-    if len(data) < 15 or data[5:7] == b"\xff\xff":
+    if len(data) < 15 or 0xFF in data[5:7] or data.count(0xFF, 7) == len(data) - 7:
         return {}
     rpm = parse_rpm(data, rpm_mode)
     wheel_kph = parse_wheel_speed_kph(data, wheel_mode)
@@ -1814,7 +2075,9 @@ def parse_riding_log_mid(
     engine_torque_request_mode = cfg.get("engine_torque_request_mode", "auto")
     engine_torque_actual_mode = cfg.get("engine_torque_actual_mode", "auto")
 
-    gear = data[13] & 0x0F if len(data) > 13 else None
+    gear = data[13] & 0x0F
+    if gear == 0x0F:
+        gear = None
 
     (
         status_fuel_injection,
@@ -1890,6 +2153,30 @@ def parse_riding_log_mid(
         "switching_info": switching_info,
     }
 
+    # The application stores all but the front caliper pressure as raw codes.
+    if len(data) >= 42 and 0xFF not in data[35:37]:
+        for index, name in (
+            (38, "front_brake_master"),
+            (40, "rear_brake_master"),
+            (41, "rear_brake_caliper"),
+        ):
+            payload[name] = data[index] if data[index] != 0xFF else None
+    if len(data) >= 79 and 0xFF not in data[75:77]:
+        payload["steering_damping"] = data[77] if data[77] != 0xFF else None
+        for bit, key in enumerate(
+            (
+                "steering_damper_ecu",
+                "steering_damper_status",
+                "steering_damper_calibration",
+            )
+        ):
+            payload[key] = (data[78] >> bit) & 1 if data[78] != 0xFF else None
+    if len(data) >= 88 and 0xFF not in data[85:87]:
+        payload["cruise_operation"] = (data[87] >> 1) & 1 if data[87] != 0xFF else None
+        payload["cruise_mode"] = data[87] & 1 if data[87] != 0xFF else None
+        if len(data) >= 89:
+            payload["cruise_set_speed"] = data[88] if data[88] != 0xFF else None
+
     for key, is_supported in supported.items():
         if not is_supported and key in payload:
             payload[key] = None
@@ -1915,6 +2202,9 @@ def parse_info_config_flags(data: bytes) -> dict[str, int | str | bool | None]:
         out[f"{name}_supported"] = mode in (0, 1) or (
             name == "wheel_speed" and mode == 2
         )
+
+    for key, index, bit, *_ in VALIDITY_LAYOUT:
+        out[f"flag_{key}"] = (data[index] >> bit) & 1
 
     # Check all three configuration groups.
     config_retry_required = needs_config_retry(data, 3)
@@ -2093,6 +2383,17 @@ def parse_mc_info_flags(data: bytes) -> dict[str, int | str]:
     return out
 
 
+def _apply_validity(data: bytes, out: dict, flags: dict, *, extended: bool) -> None:
+    """Honor advertised meter flags only. Extended meter data starts 30 bytes later."""
+    for key, _, _, index, bit in VALIDITY_LAYOUT:
+        if key not in out or flags.get(f"flag_{key}") != 0:
+            continue
+        if extended and key != "instant_fuel_consumption":
+            index += 30
+        if len(data) > index and data[index] & (1 << bit):
+            out[key] = None
+
+
 def parse_mc_info(
     data: bytes,
     cfg: dict,
@@ -2120,7 +2421,7 @@ def parse_mc_info(
             | ((data[9] & 0xFF) << 8)
             | (data[10] & 0xFF)
         )
-        total_fuel_consumed = raw * 0.01
+        total_fuel_consumed = raw * 0.01 if raw != 0xFFFFFFFF else None
 
     ecu_battery12v: float | None = None
     if len(data) > 14 and data[14] != 0xFF and gate("ecu_battery12V", 0):
@@ -2150,12 +2451,12 @@ def parse_mc_info(
     trip_a: float | None = None
     if len(data) > 39 and gate("tripA", 0):
         raw = ((data[37] & 0x01) << 16) | ((data[38] & 0xFF) << 8) | (data[39] & 0xFF)
-        trip_a = raw * 0.1
+        trip_a = raw * 0.1 if raw != 0x1FFFF else None
 
     trip_b: float | None = None
     if len(data) > 42 and gate("tripB", 0):
         raw = ((data[40] & 0x01) << 16) | ((data[41] & 0xFF) << 8) | (data[42] & 0xFF)
-        trip_b = raw * 0.1
+        trip_b = raw * 0.1 if raw != 0x1FFFF else None
 
     average_speed: int | None = None
     if len(data) > 43 and gate("average_speed", 0):
@@ -2166,7 +2467,7 @@ def parse_mc_info(
         outer_air_temperature = (data[44] & 0xFF) - 60
 
     range_symbol: int | None = None
-    if len(data) > 47 and gate("range_symbol", 0):
+    if len(data) > 47 and data[47] != 0xFF and gate("range_symbol", 0):
         range_symbol = (data[47] & 0x30) >> 4
 
     range_value: int | None = None
@@ -2178,7 +2479,7 @@ def parse_mc_info(
     fuel_consumption: float | None = None
     if len(data) > 50 and gate("fuel_consumption", 0):
         raw = ((data[49] & 0x03) << 8) | (data[50] & 0xFF)
-        fuel_consumption = raw * 0.1
+        fuel_consumption = raw * 0.1 if raw != 1023 else None
 
     total_time: int | None = None
     if len(data) > 52 and gate("total_time", 0):
@@ -2203,6 +2504,26 @@ def parse_mc_info(
         }
     )
 
+    flags = info_flags or config_flags
+    for key, index, mask in (
+        ("max_lean_left", 53, 127),
+        ("max_lean_right", 54, 127),
+        ("fuel_notification", 31, 15),
+    ):
+        if flags.get(key) == 0:
+            # A shorter 0x41 replaces the previous snapshot. Do not retain
+            # optional values just because their bytes were omitted this time.
+            raw = data[index] & mask if len(data) > index else mask
+            out[key] = raw if raw != mask else None
+    _apply_validity(data, out, flags, extended=False)
+    for key, sentinel in (
+        ("odometer", 0xFFFFF),
+        ("average_speed", 255),
+        ("outer_air_temperature", 195),
+        ("total_time", 8191),
+    ):
+        if out[key] == sentinel:
+            out[key] = None
     for key, is_supported in supported.items():
         if not is_supported and key in out:
             out[key] = None
@@ -2240,12 +2561,12 @@ def parse_riding_log_ext(
             | ((data[9] & 0xFF) << 8)
             | (data[10] & 0xFF)
         )
-        total_distance_traveled = raw * 0.1
+        total_distance_traveled = raw * 0.1 if raw != 0xFFFFFFFF else None
 
     engine_fuel_rate: float | None = None
     if len(data) > 12 and gate("engine_fuel_rate", 0):
         raw = ((data[11] & 0xFF) << 8) | (data[12] & 0xFF)
-        engine_fuel_rate = raw * 0.02
+        engine_fuel_rate = raw * 0.02 if raw != 65535 else None
 
     water_temperature: int | None = None
     if len(data) > 17 and gate("engine_water_temperature", 1):
@@ -2265,7 +2586,7 @@ def parse_riding_log_ext(
     instant_fuel_consumption: float | None = None
     if len(data) > 28 and gate("instant_fuel_consumption", 0):
         raw = ((data[27] & 0x03) << 8) | (data[28] & 0xFF)
-        instant_fuel_consumption = raw * 0.1
+        instant_fuel_consumption = raw * 0.1 if raw != 1023 else None
 
     tire_pressure_fr: float | None = None
     tire_pressure_rr: float | None = None
@@ -2293,7 +2614,7 @@ def parse_riding_log_ext(
 
     # An omitted or empty meter block must not erase the 0x41 snapshot.
     # The supported fields on the longer 0x45 have different end offsets.
-    if len(data) >= 60 and data[55:57] != b"\xff\xff":
+    if len(data) >= 60 and data[55:57] != b"\xff\xff" and data[57:65].strip(b"\xff"):
         if gate("odometer", 0) and data[57:60] != b"\xff" * 3:
             out["odometer"] = ((data[57] & 0x0F) << 16) | (data[58] << 8) | data[59]
         if len(data) >= 61 and (gate("fuel_gauge", 0) or gate("fuel_gauge", 1)):
@@ -2322,6 +2643,9 @@ def parse_riding_log_ext(
         }
     )
 
+    _apply_validity(data, out, info_flags or config_flags, extended=True)
+    if out.get("odometer") == 0xFFFFF:
+        out["odometer"] = None
     for key, is_supported in supported.items():
         if (
             not is_supported
@@ -2347,7 +2671,7 @@ def _decode_u16_scaled_with_gate(
     if (data[gate_a] & 0xFF) == 0xFF or (data[gate_b] & 0xFF) == 0xFF:
         return None
     raw = ((data[hi] & 0xFF) << 8) | (data[lo] & 0xFF)
-    return raw * scale
+    return raw * scale if raw != 0xFFFF else None
 
 
 def _decode_centered_axis_with_gate(
@@ -2365,7 +2689,7 @@ def _decode_centered_axis_with_gate(
     if (data[gate_a] & 0xFF) == 0xFF or (data[gate_b] & 0xFF) == 0xFF:
         return None
     raw = ((data[hi] & 0xFF) << 8) | (data[lo] & 0xFF)
-    if raw == 0:
+    if raw in (0, 0xFFFF):
         return None
     return (raw * span / 32768.0) - span
 
@@ -2433,12 +2757,14 @@ def parse_general_setting_capability(
     shift_lamp_level_max = data[8] & 0xFF
     shift_lamp_level_min = data[9] & 0xFF
 
-    day_flag = (data[10] & 0xC0) >> 6
-    month_flag = (data[10] & 0x30) >> 4
-    year_flag = (data[10] & 0x0C) >> 2
-    hour_flag = data[10] & 0x03
-    minute_flag = (data[11] & 0xC0) >> 6
-    second_flag = (data[11] & 0x30) >> 4
+    clock_fields = {
+        "supports_day_setting": (data[10] & 0xC0) == 0,
+        "supports_month_setting": (data[10] & 0x30) == 0,
+        "supports_year_setting": (data[10] & 0x0C) == 0,
+        "supports_hour_setting": (data[10] & 0x03) == 0,
+        "supports_minute_setting": (data[11] & 0xC0) == 0,
+        "supports_second_setting": (data[11] & 0x30) == 0,
+    }
 
     meter_indication_capability = data[11] & 0x0F
     navi_control_point_capability = (data[12] & 0xF0) >> 4
@@ -2459,17 +2785,16 @@ def parse_general_setting_capability(
             "config_valid": config_valid,
             "config_retry_required": config_retry_required,
             "general_setting_mode": general_setting_mode,
-            "clock_sync_supported": config_valid and general_setting_mode == 0,
+            # The 0x1B writer replaces the entire date and time in one operation.
+            "clock_sync_supported": config_valid
+            and data[5:7] in (b"\x05\x0a", b"\x05\x42")
+            and general_setting_mode == 0
+            and all(clock_fields.values()),
             "shift_lamp_type": shift_lamp_type,
             "shift_lamp_level_min": shift_lamp_level_min,
             "shift_lamp_level_max": shift_lamp_level_max,
             "shift_lamp_level_supported": shift_lamp_level_supported,
-            "supports_day_setting": day_flag == 0,
-            "supports_month_setting": month_flag == 0,
-            "supports_year_setting": year_flag == 0,
-            "supports_hour_setting": hour_flag == 0,
-            "supports_minute_setting": minute_flag == 0,
-            "supports_second_setting": second_flag == 0,
+            **clock_fields,
             "meter_indication_capability": meter_indication_capability,
             "navi_control_point_capability": navi_control_point_capability,
             "meter_indicator_subcap_1": meter_indicator_subcap_1,
@@ -2522,16 +2847,14 @@ def parse_service_indicator(
         return day if 1 <= day <= 31 else None
 
     def _decode_year(byte_val: int) -> int | None:
-        return None if byte_val == 0xFF else 2000 + (byte_val & 0x7F)
+        year = byte_val & 0x7F
+        return None if year == 0x7F else 2000 + year
 
     def _decode_dist(hi_idx: int, mid_idx: int, lo_idx: int) -> int | None:
-        if (data[hi_idx] & 0xFF) == 0xFF:
+        if data[hi_idx] == 0xFF:
             return None
-        return (
-            ((data[hi_idx] & 0x0F) << 16)
-            | ((data[mid_idx] & 0xFF) << 8)
-            | (data[lo_idx] & 0xFF)
-        )
+        distance = ((data[hi_idx] & 0x0F) << 16) | (data[mid_idx] << 8) | data[lo_idx]
+        return None if distance == 0xFFFFF else distance
 
     def _decode_notify(byte_val: int) -> int | None:
         return None if byte_val == 0xFF else ((byte_val & 0xF0) >> 4)
@@ -2839,24 +3162,19 @@ def parse_ack(data: bytes) -> dict[str, int | str | None]:
         out["payload_len"] = data[1] & 0xFF
     if len(data) > 2:
         out["sequence"] = data[2] & 0xFF
+    ack_command = None
     if len(data) > 3:
         ack_command = data[3] & 0xFF
         out["ack_command"] = ack_command
         out["ack_command_name"] = _frame_name(ack_command)
-    # Long ACKs echo the command payload. Byte 7 can be a character, an
-    # enable flag, or a request type. Only short ACKs have a standalone code.
-    if len(data) == 5 and out.get("ack_command") == FRAME_EMC_INFO and data[4] == 1:
-        # 0x42 requests use tail 1. Rideology advances on this ACK.
+    # Short ACKs repeat the sender's transaction byte, including nonzero IDs.
+    # The response carrying settings or telemetry determines operation success.
+    if len(data) == 5:
+        out["transaction"] = data[4]
         out["result_text"] = "acknowledged"
-    elif len(data) == 5:
-        out["result_code"] = data[4]
     elif len(data) > 5:
         out["result_text"] = "echo"
-    result_code = out.get("result_code")
-    if isinstance(result_code, int):
-        out["result_text"] = _ack_result_text(result_code)
 
-    ack_command = out.get("ack_command")
     if ack_command == FRAME_PHONE_MODEL:
         text, chunk_ids = _parse_text_chunks_by_0x05(data, start_index=5)
         out["phone_model_text"] = text
@@ -3015,6 +3333,22 @@ def parse_meter_indication_init(data: bytes) -> dict[str, int | str | bool | Non
     return out
 
 
+def _is_er500_reply(data: bytes) -> bool:
+    """Require the complete Z500 identity layout before enabling its clock test."""
+    # The display parser also accepts partial identifiers and reconstructed text.
+    # Only a direct 03 00 response with all three original chunks can opt in.
+    if (
+        len(data) != 35
+        or data[3:7] != b"\x03\x00\x02\x71"
+        or data[15:17] != b"\x02\x72"
+        or data[25:27] != b"\x02\x73"
+        or data[28:] != b"\xff" * 7
+    ):
+        return False
+    vin = data[7:15] + data[17:25] + data[27:28]
+    return vin[3:9] == b"ER500F" and vin.isalnum() and vin.isupper()
+
+
 def parse_model_info(data: bytes) -> dict[str, str | int | None]:
     """Parse model info frame (0x03), including VIN-style identity segments."""
     out: dict[str, str | int | None] = {"frame": "0x03"}
@@ -3118,7 +3452,9 @@ def parse_status_report(data: bytes) -> dict[str, int | str | None]:
         out["block_id"] = block_id
         out["block_name"] = _frame_name(block_id)
         out["result_code"] = result_code
-        out["result_text"] = _ack_result_text(result_code)
+        out["result_text"] = {0: "accepted", 1: "rejected_or_unsupported"}.get(
+            result_code, f"error_0x{result_code:02X}"
+        )
         return out
 
     # 35-byte text chunk format:
