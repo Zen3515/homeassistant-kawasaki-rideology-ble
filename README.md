@@ -27,6 +27,14 @@ Manual:
 1. Copy `custom_components/kawasaki` to `/config/custom_components/kawasaki`.
 2. Restart Home Assistant.
 
+## Building and publishing releases
+
+Push a tag such as `v2026.12.1` on the commit you want to release. The [Release workflow](https://github.com/Zen3515/homeassistant-kawasaki-rideology-ble/actions/workflows/release.yml) runs the standalone tests and publishes `kawasaki.zip` and `kawasaki.zip.sha256` on GitHub. HACS reads the version from the packaged manifest. The build strips the leading `v` from the tag.
+
+For an existing tag without a release, open **Actions → Release → Run workflow**, select `main`, and enter the tag. Existing published releases are left intact.
+
+Run `./build.sh` to package your working tree or `./build.sh v2026.12.1` to test and package a local tag. Both write `kawasaki.zip` in the repository root. Tagged builds use Git, Python 3.12+, jq, tar, zip and unzip.
+
 ## Configuration
 
 You can add `Kawasaki Rideology BLE` from the Home Assistant UI.

@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    # Publish the existing tag once when this workflow first lands on main.
+    branches: [main]
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v2026.12.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || 'v2026.12.1' }}
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.event.before == '3191d1f759dd43b8eb155f16feb15d6c416eaa16'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.build.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Test the tag and package the HACS integration
+        id: build
+        run: |
+          set -euo pipefail
+          ./build.sh "$TAG"
+          commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == branch ]]; then
+            test "$commit" = '3191d1f759dd43b8eb155f16feb15d6c416eaa16'
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$commit" != "$GITHUB_SHA" ]]; then
+            echo "The tag changed after this run started." >&2
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          sha256sum kawasaki.zip > kawasaki.zip.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: kawasaki
+          path: |
+            kawasaki.zip
+            kawasaki.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: kawasaki
+      - name: Verify and publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          sha256sum --check kawasaki.zip.sha256
+          if [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" != "$BUILT_COMMIT" ]]; then
+            echo "The remote tag no longer matches the build." >&2
+            exit 1
+          fi
+          gh release create "$TAG" kawasaki.zip kawasaki.zip.sha256 \
+            --verify-tag --title "$TAG" --generate-notes \
+            --notes 'This release adds automatic BLE4/BLE5 detection, BLE5 reliability improvements and new riding settings sensors. The Z900 and 7 Hybrid BLE4 profiles are experimental and read-only. Clock sync defaults to off. The experimental Z500 clock test still needs on-bike verification.
+
+          Install via HACS or extract `kawasaki.zip` into `/config/custom_components/kawasaki/` and restart Home Assistant.'
