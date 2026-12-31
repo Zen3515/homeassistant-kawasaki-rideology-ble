@@ -13,6 +13,8 @@ component=custom_components/kawasaki
 
 if (( $# == 1 )); then
   # Export only tracked files. The tag may predate the release workflow.
+  # Use the runner's file modes so local builds reproduce its checksum.
+  umask 022
   commit=$(git rev-parse --verify "refs/tags/$1^{commit}")
   git archive "$commit" "$component" hacs.json tests | tar -x -C "$tmp"
   (
