@@ -27,10 +27,47 @@ from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceIn
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .ble4 import MODEL_PROFILES
 from .const import CONF_MODEL, DOMAIN, MODEL_AUTO, MODEL_NAMES
 from .coordinator import KawasakiCoordinator
 
 SENSOR_DESCRIPTIONS = (
+    SensorEntityDescription(key="riding_mode", name="Riding Mode"),
+    SensorEntityDescription(key="power_mode", name="Power Mode"),
+    SensorEntityDescription(key="ktrc", name="KTRC"),
+    SensorEntityDescription(key="kqs", name="KQS"),
+    SensorEntityDescription(key="hybrid_mode", name="Hybrid Mode"),
+    SensorEntityDescription(key="transmission_mode", name="Transmission Mode"),
+    SensorEntityDescription(
+        key="traction_battery_soc",
+        name="Traction Battery Charge",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="traction_battery_soh",
+        name="Traction Battery Health",
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="traction_battery_voltage",
+        name="Traction Battery Voltage",
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="traction_battery_temperature_max",
+        name="Traction Battery Maximum Temperature",
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="traction_battery_temperature_min",
+        name="Traction Battery Minimum Temperature",
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
     SensorEntityDescription(
         key="status_fuel_injection",
         name="Fuel Injection Status",
@@ -333,7 +370,7 @@ async def async_setup_entry(
             async_add_entities(entities)
 
     add_supported()
-    if model == MODEL_AUTO:
+    if model == MODEL_AUTO or model in MODEL_PROFILES:
         entry.async_on_unload(coordinator.async_add_listener(add_supported))
 
 
@@ -399,6 +436,10 @@ class KawasakiSensor(CoordinatorEntity[KawasakiCoordinator], SensorEntity):
             "clock_sync_supported"
         )
 
+        if data.get("ble4_profile"):
+            attrs["ble4_profile"] = data["ble4_profile"]
+            attrs["meter_id"] = data.get("meter_id")
+            attrs["clock_sync_supported"] = False
         if "service_maintenance" in data:
             attrs["service_maintenance"] = data["service_maintenance"]
         attrs["supported_flags"] = {

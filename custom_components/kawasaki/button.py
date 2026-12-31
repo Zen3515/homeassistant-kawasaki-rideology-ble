@@ -47,7 +47,9 @@ class KawasakiClockButton(CoordinatorEntity[KawasakiCoordinator], ButtonEntity):
 
     @property
     def available(self) -> bool:
-        return self.coordinator.available
+        return self.coordinator.available and not self.coordinator.data.get(
+            "ble4_profile"
+        )
 
     async def async_press(self) -> None:
         """Sync the dashboard clock once."""

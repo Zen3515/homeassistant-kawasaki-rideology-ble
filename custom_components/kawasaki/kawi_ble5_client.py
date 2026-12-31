@@ -14,6 +14,7 @@ from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import establish_connection
 
+from .ble4 import MODEL_PROFILES, PROFILES, Ble4Session
 from .capabilities import (
     COMMON_SERVICE_CONFIG_LAYOUT as _COMMON_SERVICE_CONFIG_FIELD_LAYOUT,
 )
@@ -200,6 +201,13 @@ class KawiBle5Client:
         self.address = address
         self.ble_device = ble_device
         self.config = dict(config or {})
+        self.ble4: Ble4Session | None = None
+        self._ble4_model = self.config.get("ble4_model")
+        self._target_services = {SERVICE_UUID}
+        if self._ble4_model:
+            self._target_services = {MODEL_PROFILES[self._ble4_model].service}
+        elif self.config.get("auto_detect"):
+            self._target_services.update(PROFILES)
         self._profile_fields = self.config.get("supported_fields", {})
         self.rpm_mode = rpm_mode or self.config.get("rpm_mode") or "auto"
         self.wheel_mode = wheel_mode or self.config.get("wheel_mode") or "auto"
@@ -324,7 +332,7 @@ class KawiBle5Client:
 
         target_service = None
         for service in service_values:
-            if str(getattr(service, "uuid", "")).lower() == SERVICE_UUID:
+            if str(getattr(service, "uuid", "")).lower() in self._target_services:
                 target_service = service
                 break
 
@@ -380,10 +388,7 @@ class KawiBle5Client:
             self._client_label(),
             reason,
         )
-        await self._async_refresh_services_cache(
-            reason=reason,
-            allow_property_fallback=False,
-        )
+        await self._async_refresh_services_cache(reason=reason)
         self._log_startup_stage(
             "service_refresh",
             "complete",
@@ -546,6 +551,13 @@ class KawiBle5Client:
                     self._log_target_resolution(reason="deferred startup pair")
                     await self._async_start_notifications(allow_pair_fallback=False)
                     return
+                if self.ble4 and started_targets and self.connected:
+                    _LOGGER.warning(
+                        "BLE4 live stream unavailable, keeping the primary readings: %s",
+                        exc,
+                    )
+                    self._notify_targets = started_targets
+                    return
                 raise
             else:
                 started_targets.append(target)
@@ -658,18 +670,18 @@ class KawiBle5Client:
             )
             raise
 
-    async def _async_refresh_services_cache(
-        self,
-        reason: str,
-        *,
-        allow_property_fallback: bool = True,
-    ) -> None:
+    async def _async_refresh_services_cache(self, reason: str) -> None:
         """Refresh the Bleak-side GATT service cache before resolving targets."""
         if not self._client:
             return
 
-        if not allow_property_fallback:
-            self._services_cache = None
+        self._services_cache = None
+        # Bleak 2.x discovers services during connect and only exposes the
+        # current connection's services property. Keep explicit discovery
+        # on older backends without reusing handles after a failed refresh.
+        property_only = not hasattr(self._client, "_get_services") and not hasattr(
+            self._client, "get_services"
+        )
 
         if "pair completion" in reason and hasattr(self._client, "clear_cache"):
             try:
@@ -731,17 +743,15 @@ class KawiBle5Client:
                         exc,
                     )
 
-            if services is None and allow_property_fallback:
-                services = self._services_cache or getattr(
-                    self._client, "services", None
-                )
-            elif services is None:
-                cached_property_services = getattr(self._client, "services", None)
-                if cached_property_services:
+            if property_only:
+                try:
+                    services = self._client.services
+                except (BleakError, OSError, TimeoutError, AttributeError) as exc:
                     _LOGGER.debug(
-                        "Ignoring client.services property after %s on attempt %s to avoid stale reconnect handles",
+                        "GATT services unavailable after %s on attempt %s: %s",
                         reason,
                         attempt,
+                        exc,
                     )
 
             if not services:
@@ -763,7 +773,7 @@ class KawiBle5Client:
                 str(getattr(service, "uuid", "?")) for service in service_values
             ]
             has_target_service = any(
-                uuid.lower() == SERVICE_UUID for uuid in service_uuids
+                uuid.lower() in self._target_services for uuid in service_uuids
             )
             if service_values:
                 _LOGGER.debug(
@@ -785,7 +795,7 @@ class KawiBle5Client:
                 if not has_target_service:
                     _LOGGER.debug(
                         "Target service %s still missing after %s attempt(s) for %s",
-                        SERVICE_UUID,
+                        sorted(self._target_services),
                         attempt,
                         reason,
                     )
@@ -833,6 +843,8 @@ class KawiBle5Client:
         """Send a raw frame to the control characteristic."""
         if not self._client or not self.connected:
             raise RuntimeError("Not connected")
+        if self.ble4 and not self.ble4.allows(data):
+            raise ValueError("Unsupported BLE4 request")
         _LOGGER.debug(
             "Sending frame id=0x%02X len=%s",
             data[0],
@@ -865,23 +877,45 @@ class KawiBle5Client:
     def _resolve_gatt_targets(self) -> None:
         """Resolve control/notify characteristics in the target service."""
         services = self._services_cache
-        if not services:
-            _LOGGER.debug(
-                "No GATT service cache available; falling back to UUID-only targets"
-            )
-            return
-
-        service_dict = getattr(services, "services", {})
-        service_values = list(service_dict.values())
+        service_values = list(getattr(services, "services", {}).values())
+        services_by_uuid = {
+            str(service.uuid).lower(): service for service in reversed(service_values)
+        }
+        target_service = services_by_uuid.get(SERVICE_UUID)
+        if self._ble4_model or (
+            self.config.get("auto_detect") and target_service is None
+        ):
+            candidates = self._target_services.intersection(services_by_uuid, PROFILES)
+            if len(candidates) != 1:
+                if self._ble4_model or len(candidates) > 1 or self.ble4:
+                    raise RuntimeError(
+                        "Expected exactly one matching Kawasaki BLE4 service"
+                    )
+            else:
+                service_uuid = candidates.pop()
+                self.ble4 = Ble4Session(
+                    PROFILES[service_uuid],
+                    self._ble4_model,
+                    timeout=self.config.get("ble4_timeout_s", 1.0),
+                )
+                self._control_target, self._notify_targets = self.ble4.resolve(
+                    services_by_uuid[service_uuid]
+                )
+                props = getattr(self._control_target, "properties", ())
+                self.control_write_with_response = (
+                    "write" in props or "write-without-response" not in props
+                )
+                self._notify_handle_to_uuid = {
+                    c.handle: str(c.uuid).lower()
+                    for c in self._notify_targets
+                    if getattr(c, "handle", None) is not None
+                }
+                return
+        if self.ble4:
+            raise RuntimeError("Kawasaki service changed during pairing")
         if not service_values:
-            _LOGGER.debug("Empty GATT service cache; falling back to UUID-only targets")
+            _LOGGER.debug("No GATT service cache available; using BLE5 UUIDs")
             return
-
-        target_service = None
-        for service in service_values:
-            if str(getattr(service, "uuid", "")).lower() == SERVICE_UUID:
-                target_service = service
-                break
 
         if target_service is None:
             _LOGGER.warning(
@@ -1032,6 +1066,9 @@ class KawiBle5Client:
 
     async def async_request_mc_info(self) -> None:
         """Request MC info (0x41)."""
+        if self.ble4:
+            await self.ble4.refresh(self.async_send)
+            return
         # App sends a short 0x41 command (3 bytes total in decompiled code).
         _LOGGER.debug("Requesting MC info")
         await self.async_send(_build_simple_frame(FRAME_MC_INFO))
@@ -1146,6 +1183,11 @@ class KawiBle5Client:
             _LOGGER.debug("Waiting %ss before startup frames", startup_delay)
             await asyncio.sleep(startup_delay)
 
+        if self.ble4:
+            await self.ble4.startup(self.async_send)
+            return
+        if self._ble4_model:
+            raise RuntimeError("Missing BLE4 service")
         startup_source = "default startup frames"
         if self.startup_frame_profiles:
             profile_index = min(
@@ -1268,6 +1310,17 @@ class KawiBle5Client:
         self, sender: BleakGATTCharacteristic | int, data: bytearray
     ) -> None:
         """Handle notify frames emitted by the BLE characteristics."""
+        if self.ble4:
+            source = (
+                self._notify_handle_to_uuid.get(sender, "")
+                if isinstance(sender, int)
+                else str(sender.uuid).lower()
+            )
+            payload = bytes(data)
+            fields = self.ble4.receive(source, payload)
+            if fields and self.on_frame:
+                self.on_frame(payload[0], fields, payload)
+            return
         if len(data) < 3 or len(data) != data[1] + 3:
             _LOGGER.debug("Ignoring malformed BLE5 notification, length=%d", len(data))
             return

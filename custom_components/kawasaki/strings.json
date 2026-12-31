@@ -22,22 +22,23 @@
           "model": "Model",
           "preferred_proxy_source": "Preferred proxy",
           "clock_sync": "Clock sync",
-          "battery_refresh_interval": "Battery refresh while streaming"
+          "battery_refresh_interval": "Snapshot refresh while streaming"
         },
-        "description": "Auto detect reads the bike’s BLE5 capabilities. Clock sync uses Home Assistant local time. The experimental Z500 button sends one unverified settings write per press while parked with the engine off. Check the dashboard and shift lamp afterward. Leave clock sync off to avoid settings writes."
+        "description": "Auto detect checks the BLE service and reads the BLE4 meter ID or BLE5 capabilities. BLE4 support is experimental and read-only. Leave clock sync off for BLE4. Clock sync uses Home Assistant local time. The experimental Z500 button sends one unverified settings write per press while parked with the engine off. Check the dashboard and shift lamp afterward. Leave clock sync off to avoid settings writes."
       },
       "reconfigure": {
         "data": {
           "model": "Model",
           "preferred_proxy_source": "Preferred proxy",
           "clock_sync": "Clock sync",
-          "battery_refresh_interval": "Battery refresh while streaming"
+          "battery_refresh_interval": "Snapshot refresh while streaming"
         },
-        "description": "Auto detect reads the bike’s BLE5 capabilities. Clock sync uses Home Assistant local time. The experimental Z500 button sends one unverified settings write per press while parked with the engine off. Check the dashboard and shift lamp afterward. Leave clock sync off to avoid settings writes."
+        "description": "Auto detect checks the BLE service and reads the BLE4 meter ID or BLE5 capabilities. BLE4 support is experimental and read-only. Leave clock sync off for BLE4. Clock sync uses Home Assistant local time. The experimental Z500 button sends one unverified settings write per press while parked with the engine off. Check the dashboard and shift lamp afterward. Leave clock sync off to avoid settings writes."
       }
     },
     "error": {
-      "test_requires_z500": "Select the Z500 (ER500F) profile to enable the experimental test."
+      "test_requires_z500": "Select the Z500 (ER500F) profile to enable the experimental test.",
+      "ble4_clock_unsupported": "Choose Off for clock sync. BLE4 only supports telemetry reads."
     }
   }
 }

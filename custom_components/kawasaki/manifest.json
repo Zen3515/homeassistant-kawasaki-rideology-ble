@@ -15,6 +15,15 @@
   "bluetooth": [
     {
       "local_name": "Kawasaki-*"
+    },
+    {
+      "service_uuid": "92faec07-c075-4b7c-a6c2-bbd1d1a150f5"
+    },
+    {
+      "service_uuid": "5d0994f1-26c6-4af0-9b30-a691d0f19ee1"
+    },
+    {
+      "service_uuid": "8c541dd9-7faa-4045-a1b9-749e25dd7114"
     }
   ]
 }

@@ -44,11 +44,18 @@ Existing entries keep their model and proxy. To change settings, go to **Setting
 | Model | Behavior |
 | --- | --- |
 | Z500 (ER500F) | Uses the tested [profile](custom_components/kawasaki/configs/z500_er500f_config.json). The bike supplies live scaling and capability flags. |
-| Auto detect (BLE5) | Reads capabilities from the bike on connection. Useful for other models that share the BLE5 service and startup sequence. |
+| Auto detect (BLE4 / BLE5) | Checks GATT services after connection. Reads the meter part number on BLE4 or capabilities on BLE5. |
+| Z900 (2020, BLE4) | Experimental. Includes Sport, Road, Rain and Rider presets, power and KTRC. Kawasaki lists no KQS support for this profile. |
+| Z900 (2023, BLE4) | Experimental. The separate E7FD0-0328 profile advertises KTRC only among the riding settings. |
+| Ninja 7 Hybrid / Z7 Hybrid (BLE4) | Experimental. Includes fuel bars, 12 V readings, coolant, hybrid mode, traction battery charge, health, voltage and temperature when reported. |
 
-Auto detection creates sensors after the first valid response and caches the discovered profile in the Home Assistant config entry. A reconnect refreshes it. Tire pressure, suspension and IMU entities appear when their data is observed. Discovery has been tested with recorded ER500F traffic and simulated profiles. Other motorcycles still need hardware validation.
+For **Kawasaki-ZR900S**, use **Auto detect (BLE4 / BLE5)**. The recorded ZR900S session uses BLE5. The Z900 year labels above refer to specific BLE4 meters. For new entries the integration suggests Auto unless it recognizes a Z500 by name. Existing entries keep their selection.
 
-**Battery refresh while streaming** optionally requests a vehicle snapshot every 30 seconds, 1 minute or 5 minutes while battery readings are stale. The default is off. The existing recovery probe for a silent connection remains independent.
+BLE4 profiles send **read requests only**. Leave clock sync off. The integration creates sensors from received data. No Kawasaki account or API values are needed. See [testing and packet examples](docs/ble4.md) for model IDs, sample results and the offline BLE4 decoder.
+
+Auto detection on BLE5 caches capabilities across restarts. The ZR900S capture confirms odometer, trips, fuel gauge, voltage and temperature decoding. Its `0x47` reply advertises riding mode, power, KTRC and KQS. Values require a `0x48` settings reply. RPM, speed, gear and lean angle require `0x4A` telemetry. Neither frame appeared in this capture. Tire pressure, suspension and IMU entities appear when observed. The Z500 has recorded startup and telemetry coverage. The new profiles still need complete on-bike testing.
+
+**Snapshot refresh while streaming** optionally requests readings every 30 seconds, 1 minute or 5 minutes. It defaults to off. BLE4 refreshes vehicle information, settings and battery snapshots. BLE5 refreshes stale battery snapshots. A separate recovery probe handles silent connections.
 
 The **Clock sync status** diagnostic sensor holds the support flags and service information. If an automation reads these attributes from a telemetry sensor, point it at this diagnostic sensor instead. The integration no longer includes the VIN in entity attributes or frame logs.
 
@@ -196,7 +203,7 @@ This is a temporary workaround. When passkey pairing support is fully available 
 
 For each bike, Bluetooth should appear as `Kawasaki-XXXX`, where `XXXX` is the model identifier.
 
-Try **Auto detect (BLE5)** first. For a bike that needs custom startup or explicit sensor overrides, create a model config file.
+Try **Auto detect (BLE4 / BLE5)** first. The JSON generator below applies only to BLE5. For a bike that needs custom startup or explicit sensor overrides, create a model config file.
 For example, for a Z500:
 `custom_components/kawasaki/configs/z500_er500f_config.json`
 

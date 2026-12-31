@@ -30,7 +30,7 @@ from homeassistant.core import callback as hass_callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .capabilities import OPTIONAL_FIELDS
+from .capabilities import OPTIONAL_FIELDS, riding_settings
 from .clock_sync import async_sync_clock
 from .const import (
     CLOCK_AUTO,
@@ -54,6 +54,7 @@ from .kawi_ble5_client import (
     FRAME_RIDING_LOG_MID,
     FRAME_SERVICE_INDICATOR,
     FRAME_VEHICLE_SETTING_CONFIG,
+    FRAME_VEHICLE_SETTINGS,
     KawiBle5Client,
 )
 
@@ -442,7 +443,24 @@ class KawasakiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         changes = {}
         support_changed = False
-        if frame_id in STREAM_FRAMES:
+        ble4 = self._client.ble4 if self._client else None
+        if ble4:
+            self._frame_count += 1
+            for key, value in parsed.items():
+                if value is not None and not self.supported.get(key):
+                    self.supported[key] = True
+                    support_changed = True
+                if self.supported.get(key):
+                    changes[key] = value
+        elif frame_id in STREAM_FRAMES or frame_id == FRAME_VEHICLE_SETTINGS:
+            if frame_id == FRAME_VEHICLE_SETTINGS:
+                if (
+                    not self._client
+                    or not self._client.last_tuning_config_flags
+                    or len(raw) < 20
+                ):
+                    return
+                parsed = riding_settings(parsed, self._client.last_tuning_config_flags)
             self._frame_count += 1
             if frame_id == FRAME_MC_INFO:
                 self._last_mc_info = self._last_frame_monotonic
@@ -461,7 +479,8 @@ class KawasakiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 fields = self._client.config["supported_fields"].copy()
                 if self.model == MODEL_AUTO:
                     for key in OPTIONAL_FIELDS:
-                        fields[key] = self.supported.get(key, False)
+                        if key in fields or self.supported.get(key):
+                            fields[key] = self.supported.get(key, False)
                 support_changed = fields != self.supported
                 self.supported = fields
             changes[METADATA[frame_id]] = {
@@ -520,6 +539,8 @@ class KawasakiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return "disabled"
         if not self.available or not client or not client.connected:
             return "disconnected"
+        if client.ble4:
+            return "unsupported"
         if self._control_lock.locked():
             return "busy"
         async with self._control_lock:
@@ -553,7 +574,8 @@ class KawasakiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         due = (
             self._battery_interval > 0
             and (
-                self.supported.get("ecu_battery12V")
+                client.ble4 is not None
+                or self.supported.get("ecu_battery12V")
                 or self.supported.get("meter_battery12V")
             )
             and now - max(self._last_mc_info, self._session_start, last_probe)
@@ -566,6 +588,10 @@ class KawasakiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await client.async_request_mc_info()
                 except (BleakError, OSError, RuntimeError) as exc:
                     _LOGGER.debug("MC info refresh failed: %s", exc)
+                # BLE4 refresh waits for replies. After two silent probes let
+                # the connection loop reconnect instead of showing stale data.
+                if client.ble4 and stale and last_probe > self._last_frame_monotonic:
+                    raise RuntimeError("BLE4 telemetry stopped responding")
 
     async def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -635,10 +661,19 @@ class KawasakiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if self.clock_mode == CLOCK_OFF
                     else "idle"
                 }
+                if client.ble4:
+                    self.data["clock_sync_status"] = "unsupported"
+                    self.supported = {}
                 await client.async_startup_sequence()
+                if client.ble4:
+                    self.data = {
+                        **self.data,
+                        "ble4_profile": client.ble4.model,
+                        "meter_id": client.ble4.meter_id,
+                    }
                 self._save_capabilities()
                 self._set_available(True)
-                if self.clock_mode == CLOCK_AUTO:
+                if self.clock_mode == CLOCK_AUTO and not client.ble4:
                     await self.async_sync_clock()
 
                 monitor_count = 0

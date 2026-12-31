@@ -9,6 +9,7 @@ from typing import Any
 
 from homeassistant.core import HomeAssistant
 
+from .ble4 import MODEL_PROFILES
 from .capabilities import OPTIONAL_FIELDS, derive_ble5_telemetry_settings
 from .const import MODEL_AUTO, MODEL_CONFIGS
 
@@ -17,6 +18,13 @@ _LOGGER = logging.getLogger(__name__)
 
 def load_model_config(model: str) -> dict[str, Any]:
     """Load the BLE config for the selected model."""
+    if model in MODEL_PROFILES:
+        return {
+            "ble4_model": model,
+            "supported_fields": {},
+            "pair_before_startup": True,
+            "startup_delay_s": 1.0,
+        }
     if model == MODEL_AUTO:
         return {
             "auto_detect": True,

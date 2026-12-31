@@ -14,6 +14,7 @@ from homeassistant.components.bluetooth import (
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_ADDRESS
 
+from .ble4 import MODEL_PROFILES, PROFILES
 from .const import (
     CLOCK_OFF,
     CLOCK_OPTIONS,
@@ -24,10 +25,12 @@ from .const import (
     CONF_MODEL,
     CONF_PREFERRED_PROXY_SOURCE,
     DOMAIN,
+    MODEL_AUTO,
     MODEL_NAMES,
     MODEL_Z500,
     NAME_PREFIXES,
 )
+from .kawi_ble5_client import SERVICE_UUID
 
 AUTO_PROXY_SOURCE = "__auto__"
 AUTO_PROXY_LABEL = "Automatic (any available proxy)"
@@ -42,6 +45,7 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
         """Initialize the config flow."""
         self._discovery_info: BluetoothServiceInfoBleak | None = None
         self._discovered_devices: dict[str, str] = {}
+        self._suggested_models: dict[str, str] = {}
         self._address: str | None = None
         self._name: str | None = None
         self._preferred_proxy_source: str | None = None
@@ -52,6 +56,20 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
             return False
         lower = name.lower()
         return any(lower.startswith(prefix.lower()) for prefix in NAME_PREFIXES)
+
+    def _match_device(self, info: BluetoothServiceInfoBleak, name: str | None) -> bool:
+        """Keep the ER500F preset for known Z500s and detect other meters on connect."""
+        services = {uuid.lower() for uuid in info.service_uuids}
+        if not services.isdisjoint(PROFILES):
+            model = MODEL_AUTO
+        elif (name or "").casefold() in ("kawasaki-er500f", "kawasaki-z500"):
+            model = MODEL_Z500
+        elif SERVICE_UUID in services or self._matches_name(name):
+            model = MODEL_AUTO
+        else:
+            return False
+        self._suggested_models[info.address] = model
+        return True
 
     @staticmethod
     def _proxy_choice_label(source: str, scanner_name: str | None) -> str:
@@ -131,7 +149,7 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Handle the bluetooth discovery step."""
         name = discovery_info.name or discovery_info.device.name
-        if not self._matches_name(name):
+        if not self._match_device(discovery_info, name):
             return self.async_abort(reason="not_supported")
 
         self._discovery_info = discovery_info
@@ -176,7 +194,7 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
             if address in current_addresses or address in self._discovered_devices:
                 continue
             name = discovery_info.name or discovery_info.device.name
-            if not self._matches_name(name):
+            if not self._match_device(discovery_info, name):
                 continue
             self._discovered_devices[address] = name or address
 
@@ -221,6 +239,7 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=self._model_schema(
                 address=address,
                 preferred_proxy_source=self._preferred_proxy_source,
+                model=self._suggested_models.get(address, MODEL_AUTO),
             ),
         )
 
@@ -232,6 +251,12 @@ class KawasakiConfigFlow(ConfigFlow, domain=DOMAIN):
             and user_input[CONF_MODEL] != MODEL_Z500
         ):
             return {CONF_CLOCK_SYNC: "test_requires_z500"}
+        if (
+            user_input
+            and user_input[CONF_MODEL] in MODEL_PROFILES
+            and user_input.get(CONF_CLOCK_SYNC, CLOCK_OFF) != CLOCK_OFF
+        ):
+            return {CONF_CLOCK_SYNC: "ble4_clock_unsupported"}
         return {}
 
     async def async_step_reconfigure(

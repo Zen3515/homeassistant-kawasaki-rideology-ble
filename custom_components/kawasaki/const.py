@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .ble4 import MODEL_HYBRID, MODEL_Z900, MODEL_Z900_23
+
 DOMAIN = "kawasaki"
 CONF_MODEL = "model"
 CONF_PREFERRED_PROXY_SOURCE = "preferred_proxy_source"
@@ -24,7 +26,10 @@ MODEL_AUTO = "auto"
 MODEL_Z500 = "z500"
 MODEL_NAMES = {
     MODEL_Z500: "Z500 (ER500F)",
-    MODEL_AUTO: "Auto detect (BLE5)",
+    MODEL_AUTO: "Auto detect (BLE4 / BLE5)",
+    MODEL_Z900: "Z900 (2020, BLE4)",
+    MODEL_Z900_23: "Z900 (2023, BLE4)",
+    MODEL_HYBRID: "Ninja 7 Hybrid / Z7 Hybrid (BLE4)",
 }
 MODEL_CONFIGS = {
     MODEL_Z500: "z500_er500f_config.json",

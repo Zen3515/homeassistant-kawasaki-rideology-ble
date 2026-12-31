@@ -15,14 +15,19 @@ HIGH_RATE_FIELDS = (
     "az",
 )
 
-OPTIONAL_FIELDS = frozenset(HIGH_RATE_FIELDS) | {
-    "air_pressure_drop_fr",
-    "air_pressure_drop_rr",
-    "tire_pressure_fr",
-    "tire_pressure_rr",
-    "low_battery_voltage_fr",
-    "low_battery_voltage_rr",
-}
+SETTING_FIELDS = frozenset({"riding_mode", "power_mode", "ktrc", "kqs"})
+OPTIONAL_FIELDS = (
+    frozenset(HIGH_RATE_FIELDS)
+    | SETTING_FIELDS
+    | {
+        "air_pressure_drop_fr",
+        "air_pressure_drop_rr",
+        "tire_pressure_fr",
+        "tire_pressure_rr",
+        "low_battery_voltage_fr",
+        "low_battery_voltage_rr",
+    }
+)
 
 INFO_CONFIG_LAYOUT: tuple[tuple[str, int, int, int], ...] = (
     ("total_distance_traveled", 7, 0xC0, 6),
@@ -197,3 +202,21 @@ def config_retry_required(data: bytes, groups: int) -> bool:
         data[i : i + 2] != b"\xff\xff" and not data[i + 9] & 1
         for i in range(5, 5 + 10 * groups, 10)
     )
+
+
+def riding_settings(settings: dict, flags: dict) -> dict:
+    """Translate supported BLE5 settings codes into dashboard values."""
+    modes = {1: "Sport", 2: "Road", 3: "Rain", 4: "Rider"}
+    if flags.get("riding_mode") == 1:
+        modes.update({4: "Rider 1", 5: "Rider 2", 6: "Rider 3", 7: "Rider 4"})
+    level = settings.get("ktrc")
+    return {
+        "riding_mode": modes.get(settings.get("riding_mode")),
+        "power_mode": {1: "Full", 2: "Middle", 3: "Low"}.get(settings.get("power")),
+        "ktrc": "Off"
+        if level == 10
+        else str(level)
+        if level in (1, 2, 3, 4, 5)
+        else None,
+        "kqs": {1: "Off", 2: "On"}.get(settings.get("kqs")),
+    }

@@ -257,3 +257,244 @@ class TestCoordinator(unittest.IsolatedAsyncioTestCase):
             await button.async_setup_entry(self.hass, self.entry, entities.extend)
         self.assertEqual(len(entities), 2)
         self.assertNotEqual(entities[0].unique_id, entities[1].unique_id)
+
+    async def test_ble4_discovery_and_refresh_in_home_assistant(self):
+        from test_ble4 import BATTERY, COOLANT, HEV_ID, gatt
+        from test_ble4 import INFO as SNAPSHOT
+
+        from custom_components.kawasaki import ble4
+
+        self.setup_client(
+            "auto",
+            clock_sync="on_connect",
+            startup_delay_s=0,
+            ble4_timeout_s=0.005,
+            battery_refresh_interval=30,
+        )
+        entities = []
+        await sensor.async_setup_entry(self.hass, self.entry, entities.extend)
+        client = self.client
+        client._services_cache = gatt(ble4.EVHEV)
+        client._resolve_gatt_targets()
+        requests = []
+
+        async def reply(data):
+            requests.append(data)
+            if p := {7: HEV_ID, 1: SNAPSHOT, 49: BATTERY}.get(data[0]):
+                self.feed(p)
+
+        client.async_send = reply
+        client.async_start = AsyncMock()
+        client.async_stop = AsyncMock()
+        self.coord._async_resolve_ble_device = Mock(
+            return_value=(SimpleNamespace(name="Kawasaki-Hybrid"), None)
+        )
+        finished = asyncio.Event()
+        self.coord.async_add_listener(
+            lambda: finished.set() if self.coord.available else None
+        )
+        with (
+            patch(
+                "custom_components.kawasaki.coordinator.KawiBle5Client",
+                return_value=client,
+            ),
+            patch(
+                "custom_components.kawasaki.coordinator.close_stale_connections_by_address",
+                new_callable=AsyncMock,
+            ),
+        ):
+            self.coord._task = asyncio.create_task(self.coord._run())
+            try:
+                await asyncio.wait_for(finished.wait(), 1)
+                self.feed(COOLANT, COOLANT, BATTERY)
+                fields = {s.entity_description.key: s for s in entities}
+                self.assertEqual(len(entities), len(fields))
+                self.assertEqual(fields["traction_battery_soc"].native_value, 77)
+                self.assertEqual(fields["water_temperature"].native_value, 80)
+                self.assertEqual(fields["meter_battery12V"].native_value, 13.2)
+                self.assertEqual(fields["fuel_gauge"].native_value, 5)
+                self.assertNotIn("oil_temperature", fields)
+                self.assertNotIn("kqs", fields)
+                self.assertEqual(
+                    fields["clock_sync_status"].native_value, "unsupported"
+                )
+                self.assertEqual(
+                    fields["clock_sync_status"].extra_state_attributes["meter_id"],
+                    "69CF0-0324",
+                )
+                self.assertEqual(await self.coord.async_sync_clock(), "unsupported")
+                self.assertTrue(all(client.ble4.allows(p) for p in requests))
+                requests.clear()
+                await self.coord._async_check_snapshot(client, time.monotonic() + 31)
+                self.assertEqual(
+                    requests, [ble4.INFO, ble4.SETTINGS, ble4.BATTERY, ble4.EMC]
+                )
+            finally:
+                await self.coord.async_stop()
+
+    async def test_ble4_config_and_z900_entities(self):
+        from test_ble4 import ICE_ID, gatt
+
+        from custom_components.kawasaki import ble4
+
+        self.setup_client(ble4.MODEL_Z900, ble4_timeout_s=0.005, startup_delay_s=0)
+        self.assertTrue(
+            config_flow.KawasakiConfigFlow._validate_options(
+                {"model": ble4.MODEL_Z900, "clock_sync": "on_connect"}
+            )
+        )
+        entities = []
+        await sensor.async_setup_entry(self.hass, self.entry, entities.extend)
+        self.client._services_cache = gatt(ble4.ICE)
+        self.client._resolve_gatt_targets()
+
+        async def reply(data):
+            if data == ble4.IDENTIFY:
+                self.feed(ICE_ID)
+            if data == ble4.SETTINGS:
+                self.feed(bytes.fromhex("050713000020000000"))
+
+        self.client.async_send = reply
+        await self.client.async_startup_sequence()
+        status = {s.entity_description.key: s.native_value for s in entities}
+        self.assertEqual(status["riding_mode"], "Rider")
+        self.assertEqual(status["ktrc"], "Off")
+        self.assertEqual(status["power_mode"], "Low")
+        self.assertNotIn("kqs", status)
+
+    async def test_ble4_recovers_after_two_silent_probes(self):
+        from custom_components.kawasaki import ble4
+
+        self.setup_client(ble4.MODEL_Z900)
+        client = self.client
+        client.ble4 = ble4.Ble4Session(ble4.ICE, ble4.MODEL_Z900)
+        client.async_request_mc_info = AsyncMock()
+        self.coord._received_frame_count = 1
+        self.coord._last_frame_monotonic = 100
+        await self.coord._async_check_snapshot(client, 121)
+        await self.coord._async_check_snapshot(client, 122)
+        client.async_request_mc_info.assert_awaited_once()
+        # A reply between probes restarts the silence window.
+        self.coord._last_frame_monotonic = 125
+        await self.coord._async_check_snapshot(client, 146)
+        with self.assertRaisesRegex(RuntimeError, "stopped responding"):
+            await self.coord._async_check_snapshot(client, 167)
+        self.assertEqual(client.async_request_mc_info.await_count, 3)
+
+    async def test_ble5_settings_are_discovered_only_when_supported(self):
+        self.setup_client("auto")
+        entities = []
+        await sensor.async_setup_entry(self.hass, self.entry, entities.extend)
+        tuning = bytearray.fromhex("4716824700051260" + "ff" * 17)
+        settings = bytearray.fromhex("482a924800" + "ff" * 40)
+        settings[15:20] = bytes.fromhex("0509005441")
+        self.feed(INFO, tuning, settings)
+        self.assertNotIn("riding_mode", self.coord.data)
+        tuning[8:10] = bytes.fromhex("0000")
+        self.feed(tuning, settings, settings)
+        fields = {s.entity_description.key: s.native_value for s in entities}
+        self.assertEqual(len(entities), len(fields))
+        self.assertEqual(fields["riding_mode"], "Rider")
+        self.assertEqual(fields["power_mode"], "Full")
+        self.assertEqual(fields["ktrc"], "Off")
+        self.assertEqual(fields["kqs"], "On")
+        # MyRide's public BLE5 example uses byte 18 = 0A and 19 = 22.
+        settings[18:20] = bytes.fromhex("0a22")
+        self.feed(settings)
+        fields = {s.entity_description.key: s.native_value for s in entities}
+        self.assertEqual(
+            [fields[k] for k in ("riding_mode", "ktrc", "power_mode", "kqs")],
+            ["Road", "1", "Middle", "Off"],
+        )
+
+    async def test_zr900s_capabilities_and_snapshots(self):
+        """ZR900S block layouts with synthetic counters, distances and readings."""
+        self.setup_client("auto")
+        entities = []
+        await sensor.async_setup_entry(self.hass, self.entry, entities.extend)
+        info = bytes.fromhex(
+            "40200140000511fc77c400003fffff" + "ff" * 10 + "053100030cfff3ff019f"
+        )
+        tuning = bytes.fromhex("4716024700051210037fffffffffff05323fffffffd3ffffff")
+        snapshot = bytearray.fromhex("4152034100" + "ff" * 80)
+        snapshot[5:15] = bytes.fromhex("051400000000000000a0")
+        snapshot[25:35] = bytes.fromhex("05340003e805ff008c80")
+        snapshot[35:45] = bytes.fromhex("053500007b0001c81900")
+        snapshot[45:55] = bytes.fromhex("05360078ffff0200ffff")
+        extended = bytearray.fromhex("453e04" + "ff" * 62)
+        extended[15:25] = bytes.fromhex("05176400004600000000")
+        extended[25:35] = bytes.fromhex("05370055ffffffffffff")
+        extended[55:65] = bytes.fromhex("05340003e904ff008c90")
+
+        # The logger also prints the payload of each ACK as a second RX line.
+        self.feed(info, bytes.fromhex("2002054700"), b"\x47\x00", tuning, snapshot)
+        self.assertEqual(self.coord._received_frame_count, 4)
+        self.assertEqual(self.coord.data["meter_battery12V"], 12.8)
+        self.assertEqual(self.coord.data["fuel_gauge"], 5)
+        self.assertEqual(self.client.rpm_mode, "raw")
+        self.assertEqual(self.client.wheel_mode, "raw1")
+        flags = self.client.last_tuning_config_flags
+        self.assertEqual(
+            [flags[k] for k in ("riding_mode", "power", "ktrc", "kqs")],
+            [0, 1, 0, 0],
+        )
+        self.feed(extended)
+        fields = {s.entity_description.key: s.native_value for s in entities}
+        self.assertEqual(fields["odometer"], 1001)
+        self.assertEqual(fields["fuel_gauge"], 4)
+        self.assertEqual(fields["meter_battery12V"], 14.4)
+        self.assertAlmostEqual(fields["tripA"], 12.3)
+        self.assertAlmostEqual(fields["tripB"], 45.6)
+        self.assertEqual(fields["range"], 120)
+        self.assertEqual(fields["water_temperature"], 60)
+        self.assertEqual(fields["inlet_air_temperature"], 30)
+        for key in (
+            "riding_mode",
+            "power_mode",
+            "ktrc",
+            "kqs",
+            "rpm",
+            "wheel_kph",
+            "gear",
+            "lean_deg",
+        ):
+            self.assertNotIn(key, self.coord.data)
+        # A settings read uses a 45-byte request distinct from the 0x47 query.
+        self.client.async_send = AsyncMock()
+        await self.client.async_request_vehicle_settings()
+        self.client.async_send.assert_awaited_once_with(
+            bytes.fromhex("482a00ffff050900" + "ff" * 37)
+        )
+
+    async def test_model_suggestion_by_service_and_bike_name(self):
+        from custom_components.kawasaki import ble4
+        from custom_components.kawasaki.kawi_ble5_client import SERVICE_UUID
+
+        for name, services, expected in (
+            ("Meter", [ble4.EVHEV.service], "auto"),
+            ("Meter", [SERVICE_UUID.upper()], "auto"),
+            ("Kawasaki-ZR900S", [], "auto"),
+            ("Kawasaki-ER500F", [SERVICE_UUID], "z500"),
+        ):
+            with self.subTest(name=name, services=services):
+                await self._check_model_suggestion(name, services, expected)
+
+    async def _check_model_suggestion(self, name, services, expected):
+        flow = config_flow.KawasakiConfigFlow()
+        flow.hass = self.hass
+        flow.context = {"source": "bluetooth"}
+        device = SimpleNamespace(
+            address=self.entry.unique_id,
+            name=name,
+            service_uuids=services,
+        )
+        with (
+            patch.object(flow, "async_set_unique_id", new_callable=AsyncMock),
+            patch.object(flow, "_abort_if_unique_id_configured"),
+            patch.object(
+                flow, "_proxy_choices", return_value={"__auto__": "Automatic"}
+            ),
+        ):
+            await flow.async_step_bluetooth(device)
+            form = await flow.async_step_model()
+        self.assertEqual(form["data_schema"]({})["model"], expected)
